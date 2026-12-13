@@ -8,6 +8,8 @@ import type {
 
 interface Env {
   SIGNALING_ROOM: DurableObjectNamespace<SignalingRoom>;
+  CF_TURN_KEY_ID?: string;
+  CF_TURN_API_TOKEN?: string;
 }
 
 interface RoomStateMeta {
@@ -224,6 +226,43 @@ export default {
 
     if (url.pathname === '/health') {
       return Response.json({ ok: true, service: 'remote-honey-signaling' });
+    }
+
+    if (url.pathname === '/ice-servers') {
+      const fallback = [
+        { urls: 'stun:stun.cloudflare.com:3478' },
+        { urls: 'stun:stun.l.google.com:19302' },
+      ];
+      if (env.CF_TURN_KEY_ID && env.CF_TURN_API_TOKEN) {
+        try {
+          const resp = await fetch(
+            `https://rtc.live.cloudflare.com/v1/turn/keys/${env.CF_TURN_KEY_ID}/credentials/generate-ice-servers`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${env.CF_TURN_API_TOKEN}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ ttl: 86400 }),
+            }
+          );
+          if (resp.ok) {
+            const data = (await resp.json()) as { iceServers?: unknown[] };
+            if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+              return Response.json(
+                { iceServers: [...fallback, ...data.iceServers] },
+                { headers: { 'Access-Control-Allow-Origin': '*' } }
+              );
+            }
+          }
+        } catch {
+          // Fall back to STUN
+        }
+      }
+      return Response.json(
+        { iceServers: fallback },
+        { headers: { 'Access-Control-Allow-Origin': '*' } }
+      );
     }
 
     if (url.pathname.startsWith('/ws/')) {

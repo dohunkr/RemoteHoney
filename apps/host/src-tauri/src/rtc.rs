@@ -24,8 +24,72 @@ pub struct RtcHostSession {
     frame_counter: AtomicU32,
 }
 
+#[derive(serde::Deserialize)]
+struct IceServersResponse {
+    #[serde(rename = "iceServers")]
+    ice_servers: Vec<IceServerEntry>,
+}
+
+#[derive(serde::Deserialize)]
+struct IceServerEntry {
+    urls: serde_json::Value,
+    username: Option<String>,
+    credential: Option<String>,
+}
+
+async fn fetch_ice_servers(signaling_url: &str) -> Vec<RTCIceServer> {
+    let fallback = vec![RTCIceServer {
+        urls: vec![
+            "stun:stun.cloudflare.com:3478".to_string(),
+            "stun:stun.l.google.com:19302".to_string(),
+        ],
+        ..Default::default()
+    }];
+    let http_base = signaling_url
+        .trim_end_matches('/')
+        .replacen("wss://", "https://", 1)
+        .replacen("ws://", "http://", 1);
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+    else {
+        return fallback;
+    };
+    let Ok(resp) = client.get(format!("{http_base}/ice-servers")).send().await else {
+        return fallback;
+    };
+    let Ok(parsed) = resp.json::<IceServersResponse>().await else {
+        return fallback;
+    };
+    let mut out = Vec::new();
+    for entry in parsed.ice_servers {
+        let urls = match entry.urls {
+            serde_json::Value::String(s) => vec![s],
+            serde_json::Value::Array(arr) => arr
+                .into_iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !urls.is_empty() {
+            out.push(RTCIceServer {
+                urls,
+                username: entry.username.unwrap_or_default(),
+                credential: entry.credential.unwrap_or_default(),
+                ..Default::default()
+            });
+        }
+    }
+    if out.is_empty() {
+        fallback
+    } else {
+        out
+    }
+}
+
 impl RtcHostSession {
     pub async fn create(
+        signaling_url: &str,
         ice_out_tx: mpsc::UnboundedSender<String>,
     ) -> Result<(Arc<Self>, String), String> {
         let mut setting_engine = SettingEngine::default();
@@ -33,14 +97,9 @@ impl RtcHostSession {
         let api = APIBuilder::new()
             .with_setting_engine(setting_engine)
             .build();
+        let ice_servers = fetch_ice_servers(signaling_url).await;
         let config = RTCConfiguration {
-            ice_servers: vec![RTCIceServer {
-                urls: vec![
-                    "stun:stun.cloudflare.com:3478".to_string(),
-                    "stun:stun.l.google.com:19302".to_string(),
-                ],
-                ..Default::default()
-            }],
+            ice_servers,
             ..Default::default()
         };
 
@@ -240,7 +299,9 @@ mod tests {
     #[tokio::test]
     async fn test_rtc_offer_and_ice_gathering() {
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        let (sess, sdp) = RtcHostSession::create(tx).await.expect("create failed");
+        let (sess, sdp) = RtcHostSession::create("wss://remote-honey-signaling.dohunkr.workers.dev", tx)
+            .await
+            .expect("create failed");
         println!("=== OFFER SDP ===\n{sdp}");
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         while tokio::time::Instant::now() < deadline {

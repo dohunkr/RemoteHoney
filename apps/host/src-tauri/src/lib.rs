@@ -212,7 +212,7 @@ async fn start_host_internal(
                                                 prev.close().await;
                                             }
 
-                                            match rtc::RtcHostSession::create(ws_out_tx.clone()).await {
+                                            match rtc::RtcHostSession::create(&req.signaling_url, ws_out_tx.clone()).await {
                                                 Ok((session, _offer_sdp)) => {
                                                     let (m_tx, m_rx) = watch::channel(false);
                                                     let rt = tokio::runtime::Handle::current();

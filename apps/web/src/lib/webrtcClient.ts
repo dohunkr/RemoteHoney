@@ -107,12 +107,29 @@ export class RemoteHoneyPeer {
   }
 
   private async setupPeerConnection(): Promise<void> {
-    const pc = new RTCPeerConnection({
-      iceServers: [
-        { urls: 'stun:stun.cloudflare.com:3478' },
-        { urls: 'stun:stun.l.google.com:19302' },
-      ],
-    });
+    let iceServers: RTCIceServer[] = [
+      { urls: 'stun:stun.cloudflare.com:3478' },
+      { urls: 'stun:stun.l.google.com:19302' },
+    ];
+    try {
+      const httpBase = this.opts.signalingUrl
+        .replace(/\/+$/, '')
+        .replace(/^wss:/, 'https:')
+        .replace(/^ws:/, 'http:');
+      const res = await fetch(`${httpBase}/ice-servers`, {
+        signal: AbortSignal.timeout(2000),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { iceServers?: RTCIceServer[] };
+        if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+          iceServers = data.iceServers;
+        }
+      }
+    } catch {
+      // Fallback to STUN
+    }
+
+    const pc = new RTCPeerConnection({ iceServers });
     this.pc = pc;
 
     pc.onicecandidate = (e) => {
