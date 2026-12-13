@@ -106,6 +106,13 @@ impl RtcHostSession {
             .await
             .map_err(|e| format!("create_offer: {e}"))?;
         let sdp = offer.sdp.clone();
+        // Send sdp_offer BEFORE set_local_description so trickle ICE candidates never arrive before the offer
+        let offer_msg = serde_json::json!({
+            "type": "sdp_offer",
+            "sdp": sdp,
+        });
+        let _ = ice_out_tx.send(offer_msg.to_string());
+
         pc.set_local_description(offer)
             .await
             .map_err(|e| format!("set_local_description: {e}"))?;

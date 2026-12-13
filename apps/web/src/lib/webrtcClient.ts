@@ -24,6 +24,9 @@ export class RemoteHoneyPeer {
   private pc: RTCPeerConnection | null = null;
   private inputChannel: RTCDataChannel | null = null;
   private pingTimer: number | null = null;
+  private remoteDescSet = false;
+  private pendingIce: RTCIceCandidateInit[] = [];
+  private sigChain: Promise<void> = Promise.resolve();
   private opts: ConnectOptions;
 
   constructor(opts: ConnectOptions) {
@@ -49,41 +52,53 @@ export class RemoteHoneyPeer {
       ws.send(JSON.stringify(joinMsg));
     };
 
-    ws.onmessage = async (event) => {
-      const msg = JSON.parse(String(event.data)) as SignalingServerMessage;
-      if (msg.type === 'error') {
-        this.opts.onError(`${msg.code}: ${msg.message}`);
-        this.disconnect();
-        return;
-      }
+    ws.onmessage = (event) => {
+      this.sigChain = this.sigChain.then(async () => {
+        const msg = JSON.parse(String(event.data)) as SignalingServerMessage;
+        if (msg.type === 'error') {
+          this.opts.onError(`${msg.code}: ${msg.message}`);
+          this.disconnect();
+          return;
+        }
 
-      if (msg.type === 'client_joined') {
-        this.opts.onConfig(msg.config);
-        this.opts.onStatus('P2P 연결 협상 중...');
-        await this.setupPeerConnection();
-        return;
-      }
+        if (msg.type === 'client_joined') {
+          this.opts.onConfig(msg.config);
+          this.opts.onStatus('P2P 연결 협상 중...');
+          await this.setupPeerConnection();
+          return;
+        }
 
-      if (msg.type === 'sdp_offer' && this.pc) {
-        await this.pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
-        const answer = await this.pc.createAnswer();
-        await this.pc.setLocalDescription(answer);
-        this.sendSignaling({ type: 'sdp_answer', sdp: answer.sdp ?? '' });
-        return;
-      }
+        if (msg.type === 'sdp_offer' && this.pc) {
+          await this.pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
+          this.remoteDescSet = true;
+          for (const cand of this.pendingIce) {
+            await this.pc.addIceCandidate(cand);
+          }
+          this.pendingIce = [];
+          const answer = await this.pc.createAnswer();
+          await this.pc.setLocalDescription(answer);
+          this.sendSignaling({ type: 'sdp_answer', sdp: answer.sdp ?? '' });
+          return;
+        }
 
-      if (msg.type === 'ice_candidate' && this.pc) {
-        await this.pc.addIceCandidate({
-          candidate: msg.candidate,
-          sdpMid: msg.sdpMid ?? undefined,
-          sdpMLineIndex: msg.sdpMLineIndex ?? undefined,
-        });
-        return;
-      }
+        if (msg.type === 'ice_candidate' && this.pc) {
+          const cand: RTCIceCandidateInit = {
+            candidate: msg.candidate,
+            sdpMid: msg.sdpMid ?? undefined,
+            sdpMLineIndex: msg.sdpMLineIndex ?? undefined,
+          };
+          if (!this.remoteDescSet) {
+            this.pendingIce.push(cand);
+          } else {
+            await this.pc.addIceCandidate(cand);
+          }
+          return;
+        }
 
-      if (msg.type === 'peer_disconnected') {
-        this.opts.onError('호스트 연결이 종료되었습니다.');
-      }
+        if (msg.type === 'peer_disconnected') {
+          this.opts.onError('호스트 연결이 종료되었습니다.');
+        }
+      });
     };
 
     ws.onerror = () => {
@@ -184,6 +199,8 @@ export class RemoteHoneyPeer {
     this.inputChannel = null;
     this.pc?.close();
     this.pc = null;
+    this.remoteDescSet = false;
+    this.pendingIce = [];
     this.ws?.close();
     this.ws = null;
   }

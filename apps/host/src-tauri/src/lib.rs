@@ -208,13 +208,7 @@ async fn start_host_internal(
                                             }
 
                                             match rtc::RtcHostSession::create(ws_out_tx.clone()).await {
-                                                Ok((session, offer_sdp)) => {
-                                                    let offer_msg = serde_json::json!({
-                                                        "type": "sdp_offer",
-                                                        "sdp": offer_sdp,
-                                                    });
-                                                    let _ = ws_out_tx.send(offer_msg.to_string());
-
+                                                Ok((session, _offer_sdp)) => {
                                                     let (m_tx, m_rx) = watch::channel(false);
                                                     let rt = tokio::runtime::Handle::current();
 
@@ -258,12 +252,17 @@ async fn start_host_internal(
                                         }
                                         "sdp_answer" => {
                                             if let (Some(sess), Some(sdp)) = (&active_session, parsed.sdp) {
-                                                let _ = sess.apply_answer(sdp).await;
+                                                if let Err(e) = sess.apply_answer(sdp).await {
+                                                    let mut g = shared.lock().await;
+                                                    g.signaling_state = format!("Answer Error: {e}");
+                                                }
                                             }
                                         }
                                         "ice_candidate" => {
                                             if let (Some(sess), Some(cand)) = (&active_session, parsed.candidate) {
-                                                let _ = sess.add_ice(cand, parsed.sdp_mid, parsed.sdp_mline_index).await;
+                                                if let Err(e) = sess.add_ice(cand, parsed.sdp_mid, parsed.sdp_mline_index).await {
+                                                    eprintln!("[WebRTC] add_ice err: {e}");
+                                                }
                                             }
                                         }
                                         "peer_disconnected" => {
