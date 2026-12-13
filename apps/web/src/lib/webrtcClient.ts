@@ -132,8 +132,10 @@ export class RemoteHoneyPeer {
         // Close signaling socket once P2P is established to save Worker/DO quota
         this.ws?.close(1000, 'P2P established');
         this.ws = null;
-      } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-        this.opts.onError(`P2P 연결 상태: ${pc.connectionState}`);
+      } else if (pc.connectionState === 'failed') {
+        this.opts.onError(
+          `P2P 연결 실패 (ice: ${pc.iceConnectionState}, conn: ${pc.connectionState})`
+        );
       }
     };
 

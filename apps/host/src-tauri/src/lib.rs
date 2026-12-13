@@ -266,14 +266,11 @@ async fn start_host_internal(
                                             }
                                         }
                                         "peer_disconnected" => {
-                                            if let Some(tx) = media_stop_tx.take() {
-                                                let _ = tx.send(true);
-                                            }
-                                            if let Some(prev) = active_session.take() {
-                                                prev.close().await;
-                                            }
+                                            // Client closes signaling WS once P2P is established; keep active_session alive.
                                             let mut g = shared.lock().await;
-                                            g.signaling_state = "Online (Waiting for Chromebook)".to_string();
+                                            if active_session.is_none() {
+                                                g.signaling_state = "Online (Waiting for Chromebook)".to_string();
+                                            }
                                         }
                                         _ => {}
                                     }
