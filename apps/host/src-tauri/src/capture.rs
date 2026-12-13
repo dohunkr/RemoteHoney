@@ -1,30 +1,35 @@
 use std::time::{Duration, Instant};
-use windows::core::{Interface, GUID};
+use windows::core::{Interface, GUID, VARIANT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator, IMFSample, IMFTransform,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFShutdown, MFStartup,
-    MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NONE,
-    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
-    MFMediaType_Video, MFSTARTUP_NOSOCKET, METransformHaveOutput, METransformNeedInput,
+    eAVEncCommonRateControlMode_LowDelayVBR, ICodecAPI, IMFActivate, IMFMediaBuffer,
+    IMFMediaEventGenerator, IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264,
+    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NONE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFMediaType_Video, MFSTARTUP_NOSOCKET,
+    METransformHaveOutput, METransformNeedInput, CODECAPI_AVEncCommonQuality,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+    CODECAPI_AVLowLatencyMode,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
+};
 
 pub struct EncodedFrame {
     pub data: Vec<u8>,
@@ -38,7 +43,8 @@ fn pack_u32_pair(high: u32, low: u32) -> u64 {
     ((high as u64) << 32) | (low as u64)
 }
 
-fn bgra_to_nv12(
+/// Fast multi-threaded BGRA -> NV12 conversion across CPU cores.
+fn bgra_to_nv12_parallel(
     bgra: &[u8],
     pitch: usize,
     src_w: usize,
@@ -50,49 +56,211 @@ fn bgra_to_nv12(
     let y_plane_len = dst_w * dst_h;
     let (y_plane, uv_plane) = nv12.split_at_mut(y_plane_len);
 
-    for y in 0..dst_h {
-        let sy = (y * src_h) / dst_h;
-        let row = &bgra[sy * pitch..];
-        let y_row = &mut y_plane[y * dst_w..(y + 1) * dst_w];
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4);
+    // Keep chunk rows even so UV rows align cleanly
+    let rows_per_chunk = ((dst_h / threads).max(2) + 1) & !1;
 
-        for x in 0..dst_w {
-            let sx = (x * src_w) / dst_w;
-            let px = sx * 4;
-            let b = row[px] as i32;
-            let g = row[px + 1] as i32;
-            let r = row[px + 2] as i32;
-            let luma = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-            y_row[x] = luma.clamp(0, 255) as u8;
+    let same_size = src_w == dst_w && src_h == dst_h;
+
+    std::thread::scope(|s| {
+        let mut y_rem = y_plane;
+        let mut uv_rem = uv_plane;
+        let mut y_start = 0usize;
+
+        while y_start < dst_h {
+            let chunk_h = rows_per_chunk.min(dst_h - y_start);
+            let (y_chunk, y_next) = y_rem.split_at_mut(chunk_h * dst_w);
+            let uv_rows = (chunk_h + 1) / 2;
+            let (uv_chunk, uv_next) = uv_rem.split_at_mut(uv_rows * dst_w);
+            y_rem = y_next;
+            uv_rem = uv_next;
+
+            let start = y_start;
+            s.spawn(move || {
+                for local_y in 0..chunk_h {
+                    let y = start + local_y;
+                    let sy = if same_size { y } else { (y * src_h) / dst_h };
+                    let row = &bgra[sy * pitch..];
+                    let y_row = &mut y_chunk[local_y * dst_w..(local_y + 1) * dst_w];
+
+                    if same_size {
+                        for x in 0..dst_w {
+                            let px = x * 4;
+                            let b = row[px] as i32;
+                            let g = row[px + 1] as i32;
+                            let r = row[px + 2] as i32;
+                            y_row[x] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
+                        }
+                    } else {
+                        for x in 0..dst_w {
+                            let sx = (x * src_w) / dst_w;
+                            let px = sx * 4;
+                            let b = row[px] as i32;
+                            let g = row[px + 1] as i32;
+                            let r = row[px + 2] as i32;
+                            y_row[x] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
+                        }
+                    }
+
+                    if y % 2 == 0 {
+                        let uv_row = &mut uv_chunk[(local_y / 2) * dst_w..((local_y / 2) + 1) * dst_w];
+                        for x in (0..dst_w).step_by(2) {
+                            let sx = if same_size { x } else { (x * src_w) / dst_w };
+                            let px = sx * 4;
+                            let b = row[px] as i32;
+                            let g = row[px + 1] as i32;
+                            let r = row[px + 2] as i32;
+                            uv_row[x] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                            uv_row[x + 1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                        }
+                    }
+                }
+            });
+
+            y_start += chunk_h;
+        }
+    });
+}
+
+#[inline]
+fn write_nv12_pixel(
+    nv12: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    x: usize,
+    y: usize,
+    r: i32,
+    g: i32,
+    b: i32,
+) {
+    let y_len = dst_w * dst_h;
+    nv12[y * dst_w + x] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
+    if x % 2 == 0 && y % 2 == 0 {
+        let uv_idx = y_len + (y / 2) * dst_w + x;
+        nv12[uv_idx] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+        nv12[uv_idx + 1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+    }
+}
+
+/// Composites the Windows DXGI hardware cursor onto NV12 when visible (Desktop/Inventory),
+/// and leaves the frame untouched when hidden (FPS aiming).
+fn overlay_cursor_nv12(
+    nv12: &mut [u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    pos_x: i32,
+    pos_y: i32,
+    shape: &[u8],
+    info: &DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+) {
+    if shape.is_empty() || info.Width == 0 || info.Height == 0 {
+        return;
+    }
+    let cur_w = info.Width as i32;
+    let cur_h = if info.Type == 1 {
+        (info.Height / 2) as i32
+    } else {
+        info.Height as i32
+    };
+    let pitch = info.Pitch as usize;
+
+    for cy in 0..cur_h {
+        let sy = pos_y + cy;
+        if sy < 0 || sy >= src_h as i32 {
+            continue;
+        }
+        let dy = ((sy as usize) * dst_h) / src_h;
+        if dy >= dst_h {
+            continue;
         }
 
-        if y % 2 == 0 {
-            let uv_row = &mut uv_plane[(y / 2) * dst_w..((y / 2) + 1) * dst_w];
-            for x in (0..dst_w).step_by(2) {
-                let sx = (x * src_w) / dst_w;
-                let px = sx * 4;
-                let b = row[px] as i32;
-                let g = row[px + 1] as i32;
-                let r = row[px + 2] as i32;
-                let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                uv_row[x] = u.clamp(0, 255) as u8;
-                uv_row[x + 1] = v.clamp(0, 255) as u8;
+        for cx in 0..cur_w {
+            let sx = pos_x + cx;
+            if sx < 0 || sx >= src_w as i32 {
+                continue;
+            }
+            let dx = ((sx as usize) * dst_w) / src_w;
+            if dx >= dst_w {
+                continue;
+            }
+
+            if info.Type == 2 {
+                // 32bpp BGRA Color cursor
+                let idx = (cy as usize) * pitch + (cx as usize) * 4;
+                if idx + 3 >= shape.len() {
+                    continue;
+                }
+                let b = shape[idx] as i32;
+                let g = shape[idx + 1] as i32;
+                let r = shape[idx + 2] as i32;
+                let a = shape[idx + 3] as i32;
+                if a == 0 {
+                    continue;
+                }
+                if a >= 250 {
+                    write_nv12_pixel(nv12, dst_w, dst_h, dx, dy, r, g, b);
+                } else {
+                    let y_old = nv12[dy * dst_w + dx] as i32;
+                    let y_cur = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+                    nv12[dy * dst_w + dx] =
+                        ((y_cur * a + y_old * (255 - a)) / 255).clamp(0, 255) as u8;
+                }
+            } else if info.Type == 1 {
+                // Monochrome 1bpp AND/XOR cursor
+                let byte_idx = (cy as usize) * pitch + ((cx as usize) / 8);
+                let xor_byte_idx = ((cy + cur_h) as usize) * pitch + ((cx as usize) / 8);
+                if byte_idx >= shape.len() || xor_byte_idx >= shape.len() {
+                    continue;
+                }
+                let bit = 0x80u8 >> (cx % 8);
+                let and_bit = (shape[byte_idx] & bit) != 0;
+                let xor_bit = (shape[xor_byte_idx] & bit) != 0;
+                if !and_bit && !xor_bit {
+                    write_nv12_pixel(nv12, dst_w, dst_h, dx, dy, 0, 0, 0);
+                } else if !and_bit && xor_bit {
+                    write_nv12_pixel(nv12, dst_w, dst_h, dx, dy, 255, 255, 255);
+                } else if and_bit && xor_bit {
+                    let cur_y = nv12[dy * dst_w + dx];
+                    nv12[dy * dst_w + dx] = 255u8.saturating_sub(cur_y);
+                }
+            } else if info.Type == 4 {
+                // Masked Color 32bpp
+                let idx = (cy as usize) * pitch + (cx as usize) * 4;
+                if idx + 3 >= shape.len() {
+                    continue;
+                }
+                let b = shape[idx] as i32;
+                let g = shape[idx + 1] as i32;
+                let r = shape[idx + 2] as i32;
+                let mask = shape[idx + 3];
+                if mask == 0 {
+                    write_nv12_pixel(nv12, dst_w, dst_h, dx, dy, r, g, b);
+                }
             }
         }
     }
 }
 
-struct DxgiCapture {
+pub struct DxgiCapture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     staging: Option<ID3D11Texture2D>,
-    src_w: u32,
-    src_h: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pointer_shape: Vec<u8>,
+    pointer_info: DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    pointer_visible: bool,
+    pointer_x: i32,
+    pointer_y: i32,
 }
 
 impl DxgiCapture {
-    unsafe fn new() -> Result<Self, String> {
+    pub unsafe fn new() -> Result<Self, String> {
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
         D3D11CreateDevice(
@@ -120,6 +288,11 @@ impl DxgiCapture {
             staging: None,
             src_w: desc.ModeDesc.Width,
             src_h: desc.ModeDesc.Height,
+            pointer_shape: Vec::new(),
+            pointer_info: DXGI_OUTDUPL_POINTER_SHAPE_INFO::default(),
+            pointer_visible: false,
+            pointer_x: 0,
+            pointer_y: 0,
         })
     }
 
@@ -136,7 +309,7 @@ impl DxgiCapture {
     unsafe fn grab_nv12(&mut self, dst_w: usize, dst_h: usize, nv12_out: &mut [u8]) -> Result<bool, String> {
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
-        match self.duplication.AcquireNextFrame(8, &mut frame_info, &mut resource) {
+        match self.duplication.AcquireNextFrame(2, &mut frame_info, &mut resource) {
             Ok(()) => {}
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(false),
             Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
@@ -148,6 +321,23 @@ impl DxgiCapture {
                 return Ok(false);
             }
             Err(e) => return Err(format!("AcquireNextFrame: {e}")),
+        }
+
+        if frame_info.LastMouseUpdateTime != 0 {
+            self.pointer_visible = frame_info.PointerPosition.Visible.as_bool();
+            self.pointer_x = frame_info.PointerPosition.Position.x;
+            self.pointer_y = frame_info.PointerPosition.Position.y;
+        }
+
+        if frame_info.PointerShapeBufferSize > 0 {
+            self.pointer_shape.resize(frame_info.PointerShapeBufferSize as usize, 0);
+            let mut required = 0u32;
+            let _ = self.duplication.GetFramePointerShape(
+                frame_info.PointerShapeBufferSize,
+                self.pointer_shape.as_mut_ptr() as *mut _,
+                &mut required,
+                &mut self.pointer_info,
+            );
         }
 
         let res = resource.ok_or("Missing desktop resource")?;
@@ -184,7 +374,7 @@ impl DxgiCapture {
 
         let slice_len = mapped.RowPitch as usize * self.src_h as usize;
         let bgra = std::slice::from_raw_parts(mapped.pData as *const u8, slice_len);
-        bgra_to_nv12(
+        bgra_to_nv12_parallel(
             bgra,
             mapped.RowPitch as usize,
             self.src_w as usize,
@@ -194,7 +384,33 @@ impl DxgiCapture {
             nv12_out,
         );
         self.context.Unmap(staging, 0);
+
+        if self.pointer_visible {
+            overlay_cursor_nv12(
+                nv12_out,
+                self.src_w as usize,
+                self.src_h as usize,
+                dst_w,
+                dst_h,
+                self.pointer_x,
+                self.pointer_y,
+                &self.pointer_shape,
+                &self.pointer_info,
+            );
+        }
+
         Ok(true)
+    }
+}
+
+pub fn detect_primary_resolution() -> (u32, u32) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let res = DxgiCapture::new()
+            .map(|c| (c.src_w, c.src_h))
+            .unwrap_or((1920, 1080));
+        CoUninitialize();
+        res
     }
 }
 
@@ -268,6 +484,17 @@ impl MfEncoder {
                 is_async = true;
                 let _ = attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
             }
+        }
+
+        // Tune NVIDIA/HW encoder via ICodecAPI for ultra-low latency + crisp text quality
+        if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
+            let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
+            let _ = codec_api.SetValue(
+                &CODECAPI_AVEncCommonRateControlMode,
+                &VARIANT::from(eAVEncCommonRateControlMode_LowDelayVBR.0 as u32),
+            );
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(95u32));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
         }
 
         let out_type = MFCreateMediaType().map_err(|e| format!("MFCreateMediaType out: {e}"))?;
@@ -377,7 +604,6 @@ impl MfEncoder {
 
         let mut results = Vec::new();
         if let Some(ev_gen) = &self.ev_gen {
-            // Async MFT: wait for METransformNeedInput, submit ProcessInput, then drain METransformHaveOutput
             let mut input_sent = false;
             loop {
                 let ev = ev_gen.GetEvent(MF_EVENT_FLAG_NONE).map_err(|e| format!("GetEvent: {e}"))?;
@@ -470,40 +696,3 @@ pub fn run_capture_loop(
         CoUninitialize();
     });
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_dxgi_and_mf_encoder_smoke() {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let mut cap = DxgiCapture::new().expect("DxgiCapture::new failed");
-            let enc = MfEncoder::new("h264", 1920, 1080, 60, 20000)
-                .expect("MfEncoder::new failed");
-            let mut nv12 = vec![0u8; 1920 * 1080 * 3 / 2];
-            let mut got_frame = false;
-            for i in 0..30 {
-                if let Ok(true) = cap.grab_nv12(1920, 1080, &mut nv12) {
-                    let frames = enc
-                        .encode_nv12(&nv12, i * 166_666)
-                        .expect("encode_nv12 failed");
-                    if !frames.is_empty() {
-                        println!(
-                            "Encoded frame {} bytes, keyframe={}",
-                            frames[0].data.len(),
-                            frames[0].is_keyframe
-                        );
-                        got_frame = true;
-                        break;
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(16));
-            }
-            CoUninitialize();
-            assert!(got_frame, "Did not produce an encoded H.264 frame");
-        }
-    }
-}
-

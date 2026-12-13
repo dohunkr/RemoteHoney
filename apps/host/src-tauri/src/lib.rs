@@ -130,11 +130,17 @@ async fn start_host(state: State<'_, AppState>, req: StartHostRequest) -> Result
 
 async fn start_host_internal(
     shared: Arc<Mutex<SharedHostState>>,
-    req: StartHostRequest,
+    mut req: StartHostRequest,
 ) -> Result<(), String> {
     let mut guard = shared.lock().await;
     if guard.running {
         return Err("Host is already running".to_string());
+    }
+
+    if req.width == 0 || req.height == 0 {
+        let (nw, nh) = capture::detect_primary_resolution();
+        req.width = nw;
+        req.height = nh;
     }
 
     save_saved_config(&guard.config_path, &req);
@@ -212,8 +218,14 @@ async fn start_host_internal(
                                                     let (m_tx, m_rx) = watch::channel(false);
                                                     let rt = tokio::runtime::Handle::current();
 
+                                                    let (frame_tx, mut frame_rx) = mpsc::channel::<capture::EncodedFrame>(2);
                                                     let s_vid = session.clone();
-                                                    let rt_v = rt.clone();
+                                                    rt.spawn(async move {
+                                                        while let Some(frame) = frame_rx.recv().await {
+                                                            s_vid.send_video_frame(&frame).await;
+                                                        }
+                                                    });
+
                                                     capture::run_capture_loop(
                                                         req.codec.clone(),
                                                         req.width,
@@ -222,10 +234,7 @@ async fn start_host_internal(
                                                         req.bitrate_kbps,
                                                         m_rx.clone(),
                                                         move |frame| {
-                                                            let s = s_vid.clone();
-                                                            rt_v.spawn(async move {
-                                                                s.send_video_frame(&frame).await;
-                                                            });
+                                                            let _ = frame_tx.try_send(frame);
                                                         },
                                                     );
 

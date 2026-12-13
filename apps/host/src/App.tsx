@@ -28,7 +28,7 @@ export default function App() {
   const [password, setPassword] = useState('');
   const [codec, setCodec] = useState<'h264' | 'hevc' | 'av1'>('h264');
   const [fps, setFps] = useState(120);
-  const [bitrateKbps, setBitrateKbps] = useState(25000);
+  const [bitrateKbps, setBitrateKbps] = useState(45000);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [status, setStatus] = useState<HostStatus>({
@@ -106,8 +106,8 @@ export default function App() {
           signaling_url: DEFAULT_SIGNALING_URL,
           room_id: roomId.trim() || 'my-pc',
           password,
-          width: 1920,
-          height: 1080,
+          width: 0,
+          height: 0,
           fps,
           bitrate_kbps: bitrateKbps,
           codec,
