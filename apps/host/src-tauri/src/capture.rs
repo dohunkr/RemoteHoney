@@ -12,16 +12,17 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFAttributes, IMFMediaBuffer, IMFSample, IMFTransform, MFCreateAttributes,
+    IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator, IMFSample, IMFTransform,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFShutdown, MFStartup,
     MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
     MFVideoInterlace_Progressive, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT,
     MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC_UNLOCK,
-    MF_VERSION, MFMediaType_Video, MFSTARTUP_NOSOCKET,
+    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NONE,
+    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    MFMediaType_Video, MFSTARTUP_NOSOCKET, METransformHaveOutput, METransformNeedInput,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED};
 
@@ -199,9 +200,9 @@ impl DxgiCapture {
 
 struct MfEncoder {
     mft: IMFTransform,
+    ev_gen: Option<IMFMediaEventGenerator>,
+    mft_provides_samples: bool,
     output_size: u32,
-    width: u32,
-    height: u32,
     fps: u32,
 }
 
@@ -261,8 +262,12 @@ impl MfEncoder {
             .map_err(|e| format!("ActivateObject: {e}"))?;
         CoTaskMemFree(Some(activates as *const _));
 
+        let mut is_async = false;
         if let Ok(attrs) = mft.GetAttributes() {
-            let _ = attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
+            if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
+                is_async = true;
+                let _ = attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
+            }
         }
 
         let out_type = MFCreateMediaType().map_err(|e| format!("MFCreateMediaType out: {e}"))?;
@@ -284,6 +289,13 @@ impl MfEncoder {
 
         let out_info = mft.GetOutputStreamInfo(0).map_err(|e| format!("GetOutputStreamInfo: {e}"))?;
         let output_size = out_info.cbSize.max(512 * 1024);
+        let mft_provides_samples = (out_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
+
+        let ev_gen = if is_async {
+            mft.cast::<IMFMediaEventGenerator>().ok()
+        } else {
+            None
+        };
 
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
             .map_err(|e| format!("BEGIN_STREAMING: {e}"))?;
@@ -292,11 +304,61 @@ impl MfEncoder {
 
         Ok(Self {
             mft,
+            ev_gen,
+            mft_provides_samples,
             output_size,
-            width,
-            height,
             fps,
         })
+    }
+
+    unsafe fn pull_one_output(&self, pts_100ns: i64) -> Result<Option<EncodedFrame>, String> {
+        let caller_sample = if self.mft_provides_samples {
+            None
+        } else {
+            let out_buf: IMFMediaBuffer =
+                MFCreateMemoryBuffer(self.output_size).map_err(|e| format!("OutBuf: {e}"))?;
+            let s: IMFSample = MFCreateSample().map_err(|e| format!("OutSample: {e}"))?;
+            s.AddBuffer(&out_buf).map_err(|e| format!("AddOutBuf: {e}"))?;
+            Some(s)
+        };
+
+        let mut out_data = [MFT_OUTPUT_DATA_BUFFER {
+            dwStreamID: 0,
+            pSample: std::mem::ManuallyDrop::new(caller_sample),
+            dwStatus: 0,
+            pEvents: std::mem::ManuallyDrop::new(None),
+        }];
+
+        let mut status: u32 = 0;
+        match self.mft.ProcessOutput(0, &mut out_data, &mut status) {
+            Ok(()) => {
+                let sample_opt = std::mem::ManuallyDrop::into_inner(
+                    std::ptr::read(&out_data[0].pSample),
+                );
+                let Some(out_sample) = sample_opt else {
+                    return Ok(None);
+                };
+                let mut len: u32 = 0;
+                let mut ptr = std::ptr::null_mut();
+                let buf = out_sample.ConvertToContiguousBuffer().map_err(|e| format!("Contiguous: {e}"))?;
+                buf.Lock(&mut ptr, None, Some(&mut len)).map_err(|e| format!("OutLock: {e}"))?;
+                let data = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+                buf.Unlock().map_err(|e| format!("OutUnlock: {e}"))?;
+
+                let is_keyframe = out_sample
+                    .GetUINT32(&MFSAMPLE_EXTENSION_CLEAN_POINT)
+                    .unwrap_or(0)
+                    != 0;
+                Ok(Some(EncodedFrame {
+                    data,
+                    is_keyframe,
+                    timestamp_us: (pts_100ns / 10) as u64,
+                }))
+            }
+            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(None),
+            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => Ok(None),
+            Err(e) => Err(format!("ProcessOutput: {e}")),
+        }
     }
 
     unsafe fn encode_nv12(&self, nv12: &[u8], pts_100ns: i64) -> Result<Vec<EncodedFrame>, String> {
@@ -313,45 +375,33 @@ impl MfEncoder {
         sample.SetSampleTime(pts_100ns).map_err(|e| format!("SetSampleTime: {e}"))?;
         sample.SetSampleDuration(10_000_000 / self.fps as i64).map_err(|e| format!("SetSampleDuration: {e}"))?;
 
-        self.mft.ProcessInput(0, &sample, 0).map_err(|e| format!("ProcessInput: {e}"))?;
-
         let mut results = Vec::new();
-        loop {
-            let out_buf: IMFMediaBuffer =
-                MFCreateMemoryBuffer(self.output_size).map_err(|e| format!("OutBuf: {e}"))?;
-            let out_sample: IMFSample = MFCreateSample().map_err(|e| format!("OutSample: {e}"))?;
-            out_sample.AddBuffer(&out_buf).map_err(|e| format!("AddOutBuf: {e}"))?;
-
-            let mut out_data = [MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: std::mem::ManuallyDrop::new(Some(out_sample.clone())),
-                dwStatus: 0,
-                pEvents: std::mem::ManuallyDrop::new(None),
-            }];
-
-            let mut status: u32 = 0;
-            match self.mft.ProcessOutput(0, &mut out_data, &mut status) {
-                Ok(()) => {
-                    let mut len: u32 = 0;
-                    let mut ptr = std::ptr::null_mut();
-                    let buf = out_sample.ConvertToContiguousBuffer().map_err(|e| format!("Contiguous: {e}"))?;
-                    buf.Lock(&mut ptr, None, Some(&mut len)).map_err(|e| format!("OutLock: {e}"))?;
-                    let data = std::slice::from_raw_parts(ptr, len as usize).to_vec();
-                    buf.Unlock().map_err(|e| format!("OutUnlock: {e}"))?;
-
-                    let is_keyframe = out_sample
-                        .GetUINT32(&MFSAMPLE_EXTENSION_CLEAN_POINT)
-                        .unwrap_or(0)
-                        != 0;
-                    results.push(EncodedFrame {
-                        data,
-                        is_keyframe,
-                        timestamp_us: (pts_100ns / 10) as u64,
-                    });
+        if let Some(ev_gen) = &self.ev_gen {
+            // Async MFT: wait for METransformNeedInput, submit ProcessInput, then drain METransformHaveOutput
+            let mut input_sent = false;
+            loop {
+                let ev = ev_gen.GetEvent(MF_EVENT_FLAG_NONE).map_err(|e| format!("GetEvent: {e}"))?;
+                let ev_type = ev.GetType().map_err(|e| format!("GetType: {e}"))?;
+                if ev_type == METransformNeedInput.0 as u32 {
+                    if !input_sent {
+                        self.mft.ProcessInput(0, &sample, 0).map_err(|e| format!("ProcessInput: {e}"))?;
+                        input_sent = true;
+                    } else {
+                        break;
+                    }
+                } else if ev_type == METransformHaveOutput.0 as u32 {
+                    if let Some(frame) = self.pull_one_output(pts_100ns)? {
+                        results.push(frame);
+                    }
+                    if input_sent {
+                        break;
+                    }
                 }
-                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
-                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => continue,
-                Err(e) => return Err(format!("ProcessOutput: {e}")),
+            }
+        } else {
+            self.mft.ProcessInput(0, &sample, 0).map_err(|e| format!("ProcessInput: {e}"))?;
+            while let Some(frame) = self.pull_one_output(pts_100ns)? {
+                results.push(frame);
             }
         }
         Ok(results)
@@ -420,3 +470,40 @@ pub fn run_capture_loop(
         CoUninitialize();
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dxgi_and_mf_encoder_smoke() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let mut cap = DxgiCapture::new().expect("DxgiCapture::new failed");
+            let enc = MfEncoder::new("h264", 1920, 1080, 60, 20000)
+                .expect("MfEncoder::new failed");
+            let mut nv12 = vec![0u8; 1920 * 1080 * 3 / 2];
+            let mut got_frame = false;
+            for i in 0..30 {
+                if let Ok(true) = cap.grab_nv12(1920, 1080, &mut nv12) {
+                    let frames = enc
+                        .encode_nv12(&nv12, i * 166_666)
+                        .expect("encode_nv12 failed");
+                    if !frames.is_empty() {
+                        println!(
+                            "Encoded frame {} bytes, keyframe={}",
+                            frames[0].data.len(),
+                            frames[0].is_keyframe
+                        );
+                        got_frame = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            CoUninitialize();
+            assert!(got_frame, "Did not produce an encoded H.264 frame");
+        }
+    }
+}
+

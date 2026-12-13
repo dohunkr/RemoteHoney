@@ -40,6 +40,7 @@ export class RemoteHoneyPeer {
     this.ws = ws;
 
     ws.onopen = () => {
+      this.opts.onStatus('인증 확인 중...');
       const joinMsg: SignalingClientMessage = {
         type: 'join_client',
         roomId: this.opts.roomId,

@@ -3,6 +3,9 @@ import { invoke } from '@tauri-apps/api/core';
 import { disable as disableAutostart, enable as enableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart';
 import { check as checkUpdate } from '@tauri-apps/plugin-updater';
 
+const DEFAULT_SIGNALING_URL = 'wss://remote-honey-signaling.dohunkr.workers.dev';
+const WEB_CLIENT_BASE = 'https://remote-honey-web.dohunkr.workers.dev';
+
 interface HostStatus {
   running: boolean;
   room_id: string;
@@ -22,7 +25,6 @@ interface SavedConfig {
 }
 
 export default function App() {
-  const [signalingUrl, setSignalingUrl] = useState('wss://remote-honey-signaling.dohunkr.workers.dev');
   const [roomId, setRoomId] = useState('my-pc');
   const [password, setPassword] = useState('');
   const [codec, setCodec] = useState<'h264' | 'hevc' | 'av1'>('h264');
@@ -30,6 +32,7 @@ export default function App() {
   const [bitrateKbps, setBitrateKbps] = useState(25000);
   const [autostart, setAutostart] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
   const [status, setStatus] = useState<HostStatus>({
     running: false,
     room_id: 'my-pc',
@@ -43,7 +46,6 @@ export default function App() {
       try {
         const saved = await invoke<SavedConfig | null>('get_saved_config');
         if (saved) {
-          setSignalingUrl(saved.signaling_url);
           setRoomId(saved.room_id);
           setPassword(saved.password);
           setCodec(saved.codec);
@@ -52,7 +54,7 @@ export default function App() {
         }
         setAutostart(await isAutostartEnabled());
       } catch {
-        // Ignore when previewed outside Tauri
+        // Ignore outside Tauri
       }
     };
     void init();
@@ -99,6 +101,13 @@ export default function App() {
     }
   };
 
+  const handleCopyLink = async () => {
+    const url = `${WEB_CLIENT_BASE}/?room=${encodeURIComponent(roomId.trim() || 'my-pc')}`;
+    await navigator.clipboard.writeText(url);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
   const handleStart = async () => {
     setMessage(null);
     if (!password.trim()) {
@@ -108,8 +117,8 @@ export default function App() {
     try {
       await invoke('start_host', {
         req: {
-          signaling_url: signalingUrl,
-          room_id: roomId,
+          signaling_url: DEFAULT_SIGNALING_URL,
+          room_id: roomId.trim() || 'my-pc',
           password,
           width: 1920,
           height: 1080,
@@ -118,7 +127,7 @@ export default function App() {
           codec,
         },
       });
-      setMessage('호스트 스트리밍 서버가 시작되었습니다.');
+      setMessage('호스트 온라인! 이제 크롬북에서 접속 링크로 들어가세요.');
     } catch (err) {
       setMessage(String(err));
     }
@@ -146,18 +155,11 @@ export default function App() {
       <div className="grid">
         <section className="card">
           <div className="field">
-            <label>시그널링 서버 URL</label>
-            <input
-              value={signalingUrl}
-              onChange={(e) => setSignalingUrl(e.target.value)}
-              disabled={status.running}
-            />
-          </div>
-          <div className="field">
-            <label>Room ID</label>
+            <label>내 PC 이름 (Room ID)</label>
             <input
               value={roomId}
               onChange={(e) => setRoomId(e.target.value)}
+              placeholder="my-pc"
               disabled={status.running}
             />
           </div>
@@ -167,21 +169,24 @@ export default function App() {
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="클라이언트 접속 시 검증용"
+              placeholder="크롬북에서 입력할 비밀번호"
               disabled={status.running}
             />
           </div>
+          <button type="button" className="btn" onClick={handleCopyLink}>
+            {copied ? '접속 링크 복사됨 ✓' : '크롬북 접속 링크 복사'}
+          </button>
         </section>
 
         <section className="card">
           <div className="field">
-            <label>하드웨어 인코더 (DXGI + Media Foundation)</label>
+            <label>하드웨어 인코더 (NVENC)</label>
             <select
               value={codec}
               onChange={(e) => setCodec(e.target.value as 'h264' | 'hevc' | 'av1')}
               disabled={status.running}
             >
-              <option value="h264">H.264 (호환성 최상)</option>
+              <option value="h264">H.264 (초저지연 기본값)</option>
               <option value="hevc">HEVC / H.265 (고화질)</option>
               <option value="av1">AV1 (RTX 4060 Ti 지원)</option>
             </select>
@@ -215,7 +220,6 @@ export default function App() {
         <section className="card full">
           <div className="meta">
             <div>감지된 GPU: {status.gpu_adapter}</div>
-            <div>입력 엔진: Windows SendInput (상대 델타 MOUSEEVENTF_MOVE 전용)</div>
             <div>창을 닫아도 시스템 트레이에서 백그라운드로 계속 실행됩니다.</div>
           </div>
           <div className="actions">

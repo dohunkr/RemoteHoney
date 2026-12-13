@@ -4,12 +4,18 @@ import { FpsInputController } from './lib/inputCapture';
 import { LowLatencyVideoPipeline, type VideoStats } from './lib/videoPipeline';
 import { RemoteHoneyPeer } from './lib/webrtcClient';
 
-const DEFAULT_SIGNALING_URL =
+const SIGNALING_URL =
   import.meta.env.VITE_SIGNALING_URL ?? 'wss://remote-honey-signaling.dohunkr.workers.dev';
 
+function getInitialRoomId(): string {
+  const params = new URLSearchParams(window.location.search);
+  const fromQuery = params.get('room')?.trim();
+  if (fromQuery) return fromQuery;
+  return localStorage.getItem('rh_room_id') || 'my-pc';
+}
+
 export default function App() {
-  const [signalingUrl, setSignalingUrl] = useState(DEFAULT_SIGNALING_URL);
-  const [roomId, setRoomId] = useState('my-pc');
+  const [roomId, setRoomId] = useState(getInitialRoomId);
   const [password, setPassword] = useState('');
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -35,13 +41,28 @@ export default function App() {
     };
   }, []);
 
+  const cleanupSession = () => {
+    inputRef.current?.destroy();
+    inputRef.current = null;
+    pipelineRef.current?.destroy();
+    pipelineRef.current = null;
+    audioRef.current?.destroy();
+    audioRef.current = null;
+    peerRef.current?.disconnect();
+    peerRef.current = null;
+    setConnected(false);
+    setConnecting(false);
+    setPointerLocked(false);
+    setStatus('대기 중');
+  };
+
   const handleConnect = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setConnecting(true);
     setConnected(true);
+    localStorage.setItem('rh_room_id', roomId.trim());
 
-    // Wait one frame for stage/canvas mount
     requestAnimationFrame(async () => {
       if (!canvasRef.current || !stageRef.current) return;
 
@@ -53,8 +74,8 @@ export default function App() {
       await audio.init();
 
       const peer = new RemoteHoneyPeer({
-        signalingUrl,
-        roomId,
+        signalingUrl: SIGNALING_URL,
+        roomId: roomId.trim(),
         password,
         onConfig: (cfg) => {
           pipeline.configure(cfg.codec, cfg.width, cfg.height);
@@ -71,8 +92,8 @@ export default function App() {
           if (s === 'P2P 연결됨') setConnecting(false);
         },
         onError: (msg) => {
+          cleanupSession();
           setError(msg);
-          setConnecting(false);
         },
       });
       peerRef.current = peer;
@@ -88,21 +109,6 @@ export default function App() {
     });
   };
 
-  const handleDisconnect = () => {
-    inputRef.current?.destroy();
-    inputRef.current = null;
-    pipelineRef.current?.destroy();
-    pipelineRef.current = null;
-    audioRef.current?.destroy();
-    audioRef.current = null;
-    peerRef.current?.disconnect();
-    peerRef.current = null;
-    setConnected(false);
-    setConnecting(false);
-    setPointerLocked(false);
-    setStatus('대기 중');
-  };
-
   if (!connected) {
     return (
       <main className="login-shell">
@@ -112,26 +118,16 @@ export default function App() {
             <h1>RemoteHoney</h1>
           </div>
           <p className="subtitle">
-            Chromebook 초저지연 게임 스트리밍 · WebCodecs + P2P
+            내 PC에 바로 접속 · 초저지연 게임 스트리밍
           </p>
 
           <div className="field">
-            <label htmlFor="signaling">시그널링 서버 (Cloudflare Worker)</label>
-            <input
-              id="signaling"
-              value={signalingUrl}
-              onChange={(e) => setSignalingUrl(e.target.value)}
-              placeholder="wss://remote-honey-signaling.xxx.workers.dev"
-              required
-            />
-          </div>
-
-          <div className="field">
-            <label htmlFor="roomId">호스트 Room ID</label>
+            <label htmlFor="roomId">내 PC 이름 (Room ID)</label>
             <input
               id="roomId"
               value={roomId}
               onChange={(e) => setRoomId(e.target.value)}
+              placeholder="예: my-pc"
               required
             />
           </div>
@@ -144,12 +140,13 @@ export default function App() {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="호스트 PC에 설정한 비밀번호"
+              autoFocus
               required
             />
           </div>
 
           <button className="btn-primary" type="submit" disabled={connecting}>
-            {connecting ? '연결 중...' : '호스트 접속하기'}
+            {connecting ? '연결 중...' : 'PC 연결하기'}
           </button>
 
           {error && <div className="error-box">{error}</div>}
@@ -182,7 +179,7 @@ export default function App() {
         >
           {pointerLocked ? 'FPS 락 활성 (Ctrl+Shift+M 해제)' : 'FPS 마우스 락 진입'}
         </button>
-        <button type="button" className="hud-btn" onClick={handleDisconnect}>
+        <button type="button" className="hud-btn" onClick={cleanupSession}>
           연결 종료
         </button>
       </div>
