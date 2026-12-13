@@ -84,7 +84,7 @@ export class RemoteHoneyPeer {
         if (msg.type === 'ice_candidate' && this.pc) {
           const cand: RTCIceCandidateInit = {
             candidate: msg.candidate,
-            sdpMid: msg.sdpMid ?? undefined,
+            sdpMid: msg.sdpMid || undefined,
             sdpMLineIndex: msg.sdpMLineIndex ?? undefined,
           };
           if (!this.remoteDescSet) {

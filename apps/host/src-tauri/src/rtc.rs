@@ -83,39 +83,35 @@ impl RtcHostSession {
             })
         }));
 
-        let ice_tx = ice_out_tx.clone();
-        pc.on_ice_candidate(Box::new(move |cand| {
-            let tx = ice_tx.clone();
-            Box::pin(async move {
-                if let Some(c) = cand {
-                    if let Ok(json_init) = c.to_json() {
-                        let msg = serde_json::json!({
-                            "type": "ice_candidate",
-                            "candidate": json_init.candidate,
-                            "sdpMid": json_init.sdp_mid,
-                            "sdpMLineIndex": json_init.sdp_mline_index,
-                        });
-                        let _ = tx.send(msg.to_string());
-                    }
-                }
-            })
-        }));
+        let mut gather_complete = pc.gathering_complete_promise().await;
 
         let offer = pc
             .create_offer(None)
             .await
             .map_err(|e| format!("create_offer: {e}"))?;
-        let sdp = offer.sdp.clone();
-        // Send sdp_offer BEFORE set_local_description so trickle ICE candidates never arrive before the offer
+        let fallback_sdp = offer.sdp.clone();
+
+        pc.set_local_description(offer)
+            .await
+            .map_err(|e| format!("set_local_description: {e}"))?;
+
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            gather_complete.recv(),
+        )
+        .await;
+
+        let sdp = pc
+            .local_description()
+            .await
+            .map(|d| d.sdp)
+            .unwrap_or(fallback_sdp);
+
         let offer_msg = serde_json::json!({
             "type": "sdp_offer",
             "sdp": sdp,
         });
         let _ = ice_out_tx.send(offer_msg.to_string());
-
-        pc.set_local_description(offer)
-            .await
-            .map_err(|e| format!("set_local_description: {e}"))?;
 
         let session = Arc::new(Self {
             pc,
@@ -225,5 +221,25 @@ async fn handle_input_packet(data: &[u8], dc: &RTCDataChannel) {
             let _ = dc.send(&Bytes::copy_from_slice(&reply)).await;
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_rtc_offer_and_ice_gathering() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (sess, sdp) = RtcHostSession::create(tx).await.expect("create failed");
+        println!("=== OFFER SDP ===\n{sdp}");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
+                Ok(Some(msg)) => println!("=== SIGNALING OUT === {msg}"),
+                _ => break,
+            }
+        }
+        sess.close().await;
     }
 }

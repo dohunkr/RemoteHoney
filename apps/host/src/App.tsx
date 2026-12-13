@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { disable as disableAutostart, enable as enableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart';
 import { check as checkUpdate } from '@tauri-apps/plugin-updater';
 
 const DEFAULT_SIGNALING_URL = 'wss://remote-honey-signaling.dohunkr.workers.dev';
@@ -30,7 +29,6 @@ export default function App() {
   const [codec, setCodec] = useState<'h264' | 'hevc' | 'av1'>('h264');
   const [fps, setFps] = useState(120);
   const [bitrateKbps, setBitrateKbps] = useState(25000);
-  const [autostart, setAutostart] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [status, setStatus] = useState<HostStatus>({
@@ -52,7 +50,6 @@ export default function App() {
           setFps(saved.fps);
           setBitrateKbps(saved.bitrate_kbps);
         }
-        setAutostart(await isAutostartEnabled());
       } catch {
         // Ignore outside Tauri
       }
@@ -70,20 +67,6 @@ export default function App() {
     const id = window.setInterval(poll, 1500);
     return () => window.clearInterval(id);
   }, []);
-
-  const handleToggleAutostart = async () => {
-    try {
-      if (autostart) {
-        await disableAutostart();
-        setAutostart(false);
-      } else {
-        await enableAutostart();
-        setAutostart(true);
-      }
-    } catch (err) {
-      setMessage(`자동 시작 설정 실패: ${String(err)}`);
-    }
-  };
 
   const handleCheckUpdate = async () => {
     setUpdateStatus('업데이트 확인 중...');
@@ -108,13 +91,16 @@ export default function App() {
     setTimeout(() => setCopied(false), 2000);
   };
 
-  const handleStart = async () => {
+  const handleSaveAndConnect = async () => {
     setMessage(null);
     if (!password.trim()) {
-      setMessage('접속 비밀번호를 입력하세요.');
+      setMessage('계정 비밀번호를 입력하세요.');
       return;
     }
     try {
+      if (status.running) {
+        await invoke('stop_host');
+      }
       await invoke('start_host', {
         req: {
           signaling_url: DEFAULT_SIGNALING_URL,
@@ -127,16 +113,7 @@ export default function App() {
           codec,
         },
       });
-      setMessage('호스트 온라인! 이제 크롬북에서 접속 링크로 들어가세요.');
-    } catch (err) {
-      setMessage(String(err));
-    }
-  };
-
-  const handleStop = async () => {
-    try {
-      await invoke('stop_host');
-      setMessage('호스트가 중지되었습니다.');
+      setMessage('저장 완료! 이제 PC가 켜질 때마다 자동으로 접속 대기합니다.');
     } catch (err) {
       setMessage(String(err));
     }
@@ -155,22 +132,20 @@ export default function App() {
       <div className="grid">
         <section className="card">
           <div className="field">
-            <label>내 PC 이름 (Room ID)</label>
+            <label>계정 ID (내 PC 이름)</label>
             <input
               value={roomId}
               onChange={(e) => setRoomId(e.target.value)}
               placeholder="my-pc"
-              disabled={status.running}
             />
           </div>
           <div className="field">
-            <label>접속 비밀번호</label>
+            <label>계정 비밀번호</label>
             <input
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="크롬북에서 입력할 비밀번호"
-              disabled={status.running}
+              placeholder="크롬북에서 로그인할 비밀번호"
             />
           </div>
           <button type="button" className="btn" onClick={handleCopyLink}>
@@ -184,7 +159,6 @@ export default function App() {
             <select
               value={codec}
               onChange={(e) => setCodec(e.target.value as 'h264' | 'hevc' | 'av1')}
-              disabled={status.running}
             >
               <option value="h264">H.264 (초저지연 기본값)</option>
               <option value="hevc">HEVC / H.265 (고화질)</option>
@@ -196,7 +170,6 @@ export default function App() {
             <select
               value={fps}
               onChange={(e) => setFps(Number(e.target.value))}
-              disabled={status.running}
             >
               <option value={60}>60 FPS</option>
               <option value={120}>120 FPS</option>
@@ -212,7 +185,6 @@ export default function App() {
               step={1000}
               value={bitrateKbps}
               onChange={(e) => setBitrateKbps(Number(e.target.value))}
-              disabled={status.running}
             />
           </div>
         </section>
@@ -220,20 +192,11 @@ export default function App() {
         <section className="card full">
           <div className="meta">
             <div>감지된 GPU: {status.gpu_adapter}</div>
-            <div>창을 닫아도 시스템 트레이에서 백그라운드로 계속 실행됩니다.</div>
+            <div>시작 프로그램 자동 실행 및 트레이 백그라운드 대기가 기본 활성화되어 있습니다.</div>
           </div>
           <div className="actions">
-            {!status.running ? (
-              <button className="btn btn-primary" onClick={handleStart}>
-                호스트 시작
-              </button>
-            ) : (
-              <button className="btn btn-danger" onClick={handleStop}>
-                호스트 중지
-              </button>
-            )}
-            <button className="btn" onClick={handleToggleAutostart}>
-              {autostart ? '시작 프로그램 등록됨 ✓' : '시작 프로그램 등록'}
+            <button className="btn btn-primary" onClick={handleSaveAndConnect}>
+              {status.running ? '설정 저장 및 재연결' : '계정 저장 및 온라인 대기'}
             </button>
             <button className="btn" onClick={handleCheckUpdate}>
               업데이트 확인

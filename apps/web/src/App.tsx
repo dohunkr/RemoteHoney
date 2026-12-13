@@ -16,7 +16,8 @@ function getInitialRoomId(): string {
 
 export default function App() {
   const [roomId, setRoomId] = useState(getInitialRoomId);
-  const [password, setPassword] = useState('');
+  const [password, setPassword] = useState(() => localStorage.getItem('rh_password') || '');
+  const [loggedIn, setLoggedIn] = useState(() => Boolean(localStorage.getItem('rh_password')));
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [status, setStatus] = useState('대기 중');
@@ -56,12 +57,13 @@ export default function App() {
     setStatus('대기 중');
   };
 
-  const handleConnect = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const connectToPc = async () => {
     setError(null);
     setConnecting(true);
     setConnected(true);
     localStorage.setItem('rh_room_id', roomId.trim());
+    localStorage.setItem('rh_password', password);
+    setLoggedIn(true);
 
     requestAnimationFrame(async () => {
       if (!canvasRef.current || !stageRef.current) return;
@@ -109,20 +111,71 @@ export default function App() {
     });
   };
 
+  const handleLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await connectToPc();
+  };
+
+  const handleLogout = () => {
+    localStorage.removeItem('rh_password');
+    setPassword('');
+    setLoggedIn(false);
+    setError(null);
+  };
+
+  if (!connected && loggedIn) {
+    return (
+      <main className="login-shell">
+        <div className="login-card">
+          <div className="brand">
+            <div className="brand-badge">RH</div>
+            <h1>RemoteHoney</h1>
+          </div>
+          <p className="subtitle">내 PC에 바로 접속할 수 있습니다.</p>
+
+          <div className="field">
+            <label>등록된 내 PC</label>
+            <div style={{ padding: '12px', borderRadius: 10, background: '#0d1018', border: '1px solid #232a3b' }}>
+              <div style={{ fontWeight: 700, fontSize: 15 }}>{roomId}</div>
+              <div style={{ fontSize: 12, color: '#8b95b0', marginTop: 4 }}>
+                WebCodecs + P2P 초저지연 스트리밍
+              </div>
+            </div>
+          </div>
+
+          <button className="btn-primary" type="button" onClick={connectToPc} disabled={connecting}>
+            {connecting ? '연결 중...' : '내 PC 바로 접속하기'}
+          </button>
+
+          <button
+            type="button"
+            className="hud-btn"
+            style={{ width: '100%', marginTop: 10, padding: '9px' }}
+            onClick={handleLogout}
+          >
+            다른 계정으로 로그인
+          </button>
+
+          {error && <div className="error-box">{error}</div>}
+        </div>
+      </main>
+    );
+  }
+
   if (!connected) {
     return (
       <main className="login-shell">
-        <form className="login-card" onSubmit={handleConnect}>
+        <form className="login-card" onSubmit={handleLoginSubmit}>
           <div className="brand">
             <div className="brand-badge">RH</div>
             <h1>RemoteHoney</h1>
           </div>
           <p className="subtitle">
-            내 PC에 바로 접속 · 초저지연 게임 스트리밍
+            계정 로그인 한 번으로 내 PC에 원클릭 접속
           </p>
 
           <div className="field">
-            <label htmlFor="roomId">내 PC 이름 (Room ID)</label>
+            <label htmlFor="roomId">계정 ID (PC 이름)</label>
             <input
               id="roomId"
               value={roomId}
@@ -133,7 +186,7 @@ export default function App() {
           </div>
 
           <div className="field">
-            <label htmlFor="password">접속 비밀번호</label>
+            <label htmlFor="password">계정 비밀번호</label>
             <input
               id="password"
               type="password"
@@ -146,7 +199,7 @@ export default function App() {
           </div>
 
           <button className="btn-primary" type="submit" disabled={connecting}>
-            {connecting ? '연결 중...' : 'PC 연결하기'}
+            {connecting ? '연결 중...' : '로그인 및 접속'}
           </button>
 
           {error && <div className="error-box">{error}</div>}

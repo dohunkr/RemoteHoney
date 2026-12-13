@@ -14,7 +14,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Manager, State, WindowEvent,
 };
-use tauri_plugin_autostart::MacosLauncher;
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
@@ -369,6 +369,9 @@ pub fn run() {
                     let _ = win.hide();
                 }
             }
+
+            // Always register Windows autostart (--minimized) automatically
+            let _ = app.autolaunch().enable();
 
             // Auto-start host stream if saved config exists
             if let Some(saved) = load_saved_config(&config_path) {
