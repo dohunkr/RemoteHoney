@@ -1,0 +1,208 @@
+use crate::capture::EncodedFrame;
+use crate::input;
+use bytes::Bytes;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use webrtc::api::APIBuilder;
+use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
+use webrtc::data_channel::data_channel_message::DataChannelMessage;
+use webrtc::data_channel::RTCDataChannel;
+use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+use webrtc::ice_transport::ice_server::RTCIceServer;
+use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::peer_connection::RTCPeerConnection;
+
+const MAX_CHUNK_PAYLOAD: usize = 16 * 1024;
+
+pub struct RtcHostSession {
+    pub pc: Arc<RTCPeerConnection>,
+    pub video_dc: Arc<RTCDataChannel>,
+    pub audio_dc: Arc<RTCDataChannel>,
+    frame_counter: AtomicU32,
+}
+
+impl RtcHostSession {
+    pub async fn create(
+        ice_out_tx: mpsc::UnboundedSender<String>,
+    ) -> Result<(Arc<Self>, String), String> {
+        let api = APIBuilder::new().build();
+        let config = RTCConfiguration {
+            ice_servers: vec![RTCIceServer {
+                urls: vec!["stun:stun.cloudflare.com:3478".to_string()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let pc = Arc::new(
+            api.new_peer_connection(config)
+                .await
+                .map_err(|e| format!("new_peer_connection: {e}"))?,
+        );
+
+        let unreliable = RTCDataChannelInit {
+            ordered: Some(false),
+            max_retransmits: Some(0),
+            ..Default::default()
+        };
+
+        let video_dc = pc
+            .create_data_channel("video", Some(unreliable.clone()))
+            .await
+            .map_err(|e| format!("create video dc: {e}"))?;
+        let audio_dc = pc
+            .create_data_channel("audio", Some(unreliable))
+            .await
+            .map_err(|e| format!("create audio dc: {e}"))?;
+        let input_dc = pc
+            .create_data_channel("input", None)
+            .await
+            .map_err(|e| format!("create input dc: {e}"))?;
+
+        let input_dc_clone = input_dc.clone();
+        input_dc.on_message(Box::new(move |msg: DataChannelMessage| {
+            let dc = input_dc_clone.clone();
+            Box::pin(async move {
+                handle_input_packet(&msg.data, &dc).await;
+            })
+        }));
+
+        let ice_tx = ice_out_tx.clone();
+        pc.on_ice_candidate(Box::new(move |cand| {
+            let tx = ice_tx.clone();
+            Box::pin(async move {
+                if let Some(c) = cand {
+                    if let Ok(json_init) = c.to_json() {
+                        let msg = serde_json::json!({
+                            "type": "ice_candidate",
+                            "candidate": json_init.candidate,
+                            "sdpMid": json_init.sdp_mid,
+                            "sdpMLineIndex": json_init.sdp_mline_index,
+                        });
+                        let _ = tx.send(msg.to_string());
+                    }
+                }
+            })
+        }));
+
+        let offer = pc
+            .create_offer(None)
+            .await
+            .map_err(|e| format!("create_offer: {e}"))?;
+        let sdp = offer.sdp.clone();
+        pc.set_local_description(offer)
+            .await
+            .map_err(|e| format!("set_local_description: {e}"))?;
+
+        let session = Arc::new(Self {
+            pc,
+            video_dc,
+            audio_dc,
+            frame_counter: AtomicU32::new(1),
+        });
+        Ok((session, sdp))
+    }
+
+    pub async fn apply_answer(&self, sdp: String) -> Result<(), String> {
+        let answer = RTCSessionDescription::answer(sdp).map_err(|e| format!("bad answer: {e}"))?;
+        self.pc
+            .set_remote_description(answer)
+            .await
+            .map_err(|e| format!("set_remote_description: {e}"))
+    }
+
+    pub async fn add_ice(
+        &self,
+        candidate: String,
+        sdp_mid: Option<String>,
+        sdp_mline_index: Option<u16>,
+    ) -> Result<(), String> {
+        self.pc
+            .add_ice_candidate(RTCIceCandidateInit {
+                candidate,
+                sdp_mid,
+                sdp_mline_index,
+                username_fragment: None,
+            })
+            .await
+            .map_err(|e| format!("add_ice_candidate: {e}"))
+    }
+
+    pub async fn send_video_frame(&self, frame: &EncodedFrame) {
+        if self.video_dc.ready_state()
+            != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+        {
+            return;
+        }
+        let frame_id = self.frame_counter.fetch_add(1, Ordering::Relaxed);
+        let chunks: Vec<&[u8]> = frame.data.chunks(MAX_CHUNK_PAYLOAD).collect();
+        let chunk_count = chunks.len().max(1) as u16;
+        let flags: u8 = if frame.is_keyframe { 1 } else { 0 };
+
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let mut pkt = Vec::with_capacity(18 + chunk.len());
+            pkt.push(0x01); // PacketType::VideoFrame
+            pkt.push(flags);
+            pkt.extend_from_slice(&frame_id.to_le_bytes());
+            pkt.extend_from_slice(&frame.timestamp_us.to_le_bytes());
+            pkt.extend_from_slice(&(idx as u16).to_le_bytes());
+            pkt.extend_from_slice(&chunk_count.to_le_bytes());
+            pkt.extend_from_slice(chunk);
+            let _ = self.video_dc.send(&Bytes::from(pkt)).await;
+        }
+    }
+
+    pub async fn send_audio_pcm(&self, pcm_bytes: &[u8]) {
+        if self.audio_dc.ready_state()
+            != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+        {
+            return;
+        }
+        let mut pkt = Vec::with_capacity(1 + pcm_bytes.len());
+        pkt.push(0x02); // PacketType::AudioFrame
+        pkt.extend_from_slice(pcm_bytes);
+        let _ = self.audio_dc.send(&Bytes::from(pkt)).await;
+    }
+
+    pub async fn close(&self) {
+        let _ = self.pc.close().await;
+    }
+}
+
+async fn handle_input_packet(data: &[u8], dc: &RTCDataChannel) {
+    if data.is_empty() {
+        return;
+    }
+    match data[0] {
+        // MouseDelta: [0x10][dx:i32][dy:i32]
+        0x10 if data.len() >= 9 => {
+            let dx = i32::from_le_bytes(data[1..5].try_into().unwrap());
+            let dy = i32::from_le_bytes(data[5..9].try_into().unwrap());
+            input::inject_mouse_delta(dx, dy);
+        }
+        // MouseButton: [0x11][btn:u8][down:u8]
+        0x11 if data.len() >= 3 => {
+            input::inject_mouse_button(data[1], data[2] != 0);
+        }
+        // MouseWheel: [0x12][dx:i32][dy:i32]
+        0x12 if data.len() >= 9 => {
+            let dy = i32::from_le_bytes(data[5..9].try_into().unwrap());
+            input::inject_mouse_wheel(dy);
+        }
+        // KeyEvent: [0x13][codeHash:u32][down:u8]
+        0x13 if data.len() >= 6 => {
+            let code_hash = u32::from_le_bytes(data[1..5].try_into().unwrap());
+            input::inject_key_hash(code_hash, data[5] != 0);
+        }
+        // LatencyPing: [0x20][ts:f64] -> LatencyPong: [0x21][ts:f64]
+        0x20 if data.len() >= 9 => {
+            let mut reply = [0u8; 9];
+            reply[0] = 0x21;
+            reply[1..9].copy_from_slice(&data[1..9]);
+            let _ = dc.send(&Bytes::copy_from_slice(&reply)).await;
+        }
+        _ => {}
+    }
+}

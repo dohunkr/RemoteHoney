@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for RemoteHoney Host",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "autostart:default",
+    "updater:default"
+  ]
+}

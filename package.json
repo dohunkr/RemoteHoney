@@ -1,0 +1,18 @@
+{
+  "name": "remote-honey",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/signaling",
+    "apps/web",
+    "apps/host"
+  ],
+  "scripts": {
+    "dev:signaling": "npm --workspace=@remote-honey/signaling run dev",
+    "dev:web": "npm --workspace=@remote-honey/web run dev",
+    "dev:host": "npm --workspace=@remote-honey/host run tauri dev",
+    "build:web": "npm --workspace=@remote-honey/web run build",
+    "typecheck": "npm --workspace=@remote-honey/protocol run typecheck && npm --workspace=@remote-honey/signaling run typecheck && npm --workspace=@remote-honey/web run typecheck"
+  }
+}
