@@ -93,12 +93,15 @@ export class RemoteHoneyPeer {
 
   private async setupPeerConnection(): Promise<void> {
     const pc = new RTCPeerConnection({
-      iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }],
+      iceServers: [
+        { urls: 'stun:stun.cloudflare.com:3478' },
+        { urls: 'stun:stun.l.google.com:19302' },
+      ],
     });
     this.pc = pc;
 
     pc.onicecandidate = (e) => {
-      if (e.candidate) {
+      if (e.candidate && e.candidate.candidate) {
         this.sendSignaling({
           type: 'ice_candidate',
           candidate: e.candidate.candidate,

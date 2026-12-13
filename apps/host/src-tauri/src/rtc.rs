@@ -4,6 +4,7 @@ use bytes::Bytes;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
+use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
@@ -27,10 +28,17 @@ impl RtcHostSession {
     pub async fn create(
         ice_out_tx: mpsc::UnboundedSender<String>,
     ) -> Result<(Arc<Self>, String), String> {
-        let api = APIBuilder::new().build();
+        let mut setting_engine = SettingEngine::default();
+        setting_engine.set_include_loopback_candidate(true);
+        let api = APIBuilder::new()
+            .with_setting_engine(setting_engine)
+            .build();
         let config = RTCConfiguration {
             ice_servers: vec![RTCIceServer {
-                urls: vec!["stun:stun.cloudflare.com:3478".to_string()],
+                urls: vec![
+                    "stun:stun.cloudflare.com:3478".to_string(),
+                    "stun:stun.l.google.com:19302".to_string(),
+                ],
                 ..Default::default()
             }],
             ..Default::default()
@@ -66,6 +74,12 @@ impl RtcHostSession {
             let dc = input_dc_clone.clone();
             Box::pin(async move {
                 handle_input_packet(&msg.data, &dc).await;
+            })
+        }));
+
+        pc.on_ice_connection_state_change(Box::new(|state| {
+            Box::pin(async move {
+                eprintln!("[WebRTC] ICE connection state: {state}");
             })
         }));
 
