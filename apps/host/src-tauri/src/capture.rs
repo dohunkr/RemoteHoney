@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
 use windows::Win32::Media::MediaFoundation::{
-    eAVEncCommonRateControlMode_LowDelayVBR, ICodecAPI, IMFActivate, IMFMediaBuffer,
+    eAVEncCommonRateControlMode_CBR, ICodecAPI, IMFActivate, IMFMediaBuffer,
     IMFMediaEventGenerator, IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer,
     MFCreateSample, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264,
     MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
@@ -23,9 +23,10 @@ use windows::Win32::Media::MediaFoundation::{
     MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NONE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
     MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFMediaType_Video, MFSTARTUP_NOSOCKET,
-    METransformHaveOutput, METransformNeedInput, CODECAPI_AVEncCommonQuality,
-    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
-    CODECAPI_AVLowLatencyMode,
+    METransformHaveOutput, METransformNeedInput, CODECAPI_AVEncCommonMaxBitRate,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
+    CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode,
 };
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
@@ -487,14 +488,19 @@ impl MfEncoder {
         }
 
         // Tune NVIDIA/HW encoder via ICodecAPI for ultra-low latency + crisp text quality
+        let target_bps = bitrate_kbps.saturating_mul(1000);
         if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
             let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
             let _ = codec_api.SetValue(
                 &CODECAPI_AVEncCommonRateControlMode,
-                &VARIANT::from(eAVEncCommonRateControlMode_LowDelayVBR.0 as u32),
+                &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
             );
-            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(95u32));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(target_bps));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(target_bps));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(100u32));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(100u32));
             let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps.max(30)));
         }
 
         let out_type = MFCreateMediaType().map_err(|e| format!("MFCreateMediaType out: {e}"))?;

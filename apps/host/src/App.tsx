@@ -28,7 +28,7 @@ export default function App() {
   const [password, setPassword] = useState('');
   const [codec, setCodec] = useState<'h264' | 'hevc' | 'av1'>('h264');
   const [fps, setFps] = useState(120);
-  const [bitrateKbps, setBitrateKbps] = useState(45000);
+  const [bitrateKbps, setBitrateKbps] = useState(50000);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [status, setStatus] = useState<HostStatus>({
