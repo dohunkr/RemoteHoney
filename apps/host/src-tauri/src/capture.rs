@@ -768,15 +768,23 @@ pub fn run_capture_loop(
         let mut nv12 = vec![0u8; nv12_size];
         let frame_interval = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
         let start = Instant::now();
+        let mut has_frame = false;
+        let mut last_sent = Instant::now();
 
         while !*stop_rx.borrow_and_update() {
             let tick = Instant::now();
-            if let Ok(true) = cap.grab_nv12(width as usize, height as usize, &mut nv12) {
+            let got_new = matches!(cap.grab_nv12(width as usize, height as usize, &mut nv12), Ok(true));
+            if got_new {
+                has_frame = true;
+            }
+            // Send on new DXGI frame, or every 500ms if desktop is static so client never sees black screen
+            if got_new || (has_frame && last_sent.elapsed() >= Duration::from_millis(500)) {
                 let pts_100ns = (start.elapsed().as_nanos() / 100) as i64;
                 if let Ok(frames) = enc.encode_nv12(&nv12, pts_100ns) {
                     for f in frames {
                         on_frame(f);
                     }
+                    last_sent = Instant::now();
                 }
             } else {
                 std::thread::sleep(Duration::from_millis(1));

@@ -15,7 +15,7 @@ use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
 
-const MAX_CHUNK_PAYLOAD: usize = 16 * 1024;
+const MAX_CHUNK_PAYLOAD: usize = 32 * 1024;
 
 pub struct RtcHostSession {
     pub pc: Arc<RTCPeerConnection>,
@@ -109,18 +109,23 @@ impl RtcHostSession {
                 .map_err(|e| format!("new_peer_connection: {e}"))?,
         );
 
-        let unreliable = RTCDataChannelInit {
+        let video_opts = RTCDataChannelInit {
+            ordered: Some(false),
+            max_retransmits: Some(2),
+            ..Default::default()
+        };
+        let audio_opts = RTCDataChannelInit {
             ordered: Some(false),
             max_retransmits: Some(0),
             ..Default::default()
         };
 
         let video_dc = pc
-            .create_data_channel("video", Some(unreliable.clone()))
+            .create_data_channel("video", Some(video_opts))
             .await
             .map_err(|e| format!("create video dc: {e}"))?;
         let audio_dc = pc
-            .create_data_channel("audio", Some(unreliable))
+            .create_data_channel("audio", Some(audio_opts))
             .await
             .map_err(|e| format!("create audio dc: {e}"))?;
         let input_dc = pc
