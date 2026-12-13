@@ -227,8 +227,8 @@ export default {
     }
 
     if (url.pathname.startsWith('/ws/')) {
-      const roomId = url.pathname.slice('/ws/'.length).trim();
-      if (!roomId || !/^[a-zA-Z0-9_-]{3,48}$/.test(roomId)) {
+      const roomId = decodeURIComponent(url.pathname.slice('/ws/'.length)).trim();
+      if (!roomId || roomId.length > 128) {
         return new Response('Invalid roomId', { status: 400 });
       }
       const id = env.SIGNALING_ROOM.idFromName(roomId);

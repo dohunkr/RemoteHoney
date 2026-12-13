@@ -148,8 +148,9 @@ async fn start_host_internal(
 
     tauri::async_runtime::spawn(async move {
         let base = req.signaling_url.trim_end_matches('/');
-        let ws_url = format!("{base}/ws/{}", req.room_id);
-        let password_hash = sha256_room_password(&req.room_id, &req.password);
+        let room = req.room_id.trim();
+        let ws_url = format!("{base}/ws/{room}");
+        let password_hash = sha256_room_password(room, &req.password);
 
         let mut active_session: Option<Arc<rtc::RtcHostSession>> = None;
         let mut media_stop_tx: Option<watch::Sender<bool>> = None;
