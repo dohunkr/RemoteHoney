@@ -160,8 +160,14 @@ async fn start_host_internal(
         let mut active_session: Option<Arc<rtc::RtcHostSession>> = None;
         let mut media_stop_tx: Option<watch::Sender<bool>> = None;
 
-        match connect_async(&ws_url).await {
-            Ok((ws_stream, _)) => {
+        let ws_res = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            connect_async(&ws_url),
+        )
+        .await;
+
+        match ws_res {
+            Ok(Ok((ws_stream, _))) => {
                 let (mut write, mut read) = ws_stream.split();
                 let payload = RegisterHostPayload {
                     msg_type: "register_host",
@@ -290,9 +296,16 @@ async fn start_host_internal(
                     }
                 }
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 let mut g = shared.lock().await;
                 g.signaling_state = format!("Signaling Error: {err}");
+                g.running = false;
+                g.stop_tx = None;
+                return;
+            }
+            Err(_) => {
+                let mut g = shared.lock().await;
+                g.signaling_state = "Signaling Error: Connection Timeout".to_string();
                 g.running = false;
                 g.stop_tx = None;
                 return;
@@ -336,6 +349,7 @@ fn show_main_window(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let gpu_adapter = gpu::detect_primary_gpu();
     let start_minimized = std::env::args().any(|a| a == "--minimized");
 
