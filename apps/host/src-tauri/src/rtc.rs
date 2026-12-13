@@ -80,6 +80,14 @@ impl RtcHostSession {
         pc.on_ice_connection_state_change(Box::new(|state| {
             Box::pin(async move {
                 eprintln!("[WebRTC] ICE connection state: {state}");
+                if matches!(
+                    state,
+                    webrtc::ice_transport::ice_connection_state::RTCIceConnectionState::Disconnected
+                        | webrtc::ice_transport::ice_connection_state::RTCIceConnectionState::Failed
+                        | webrtc::ice_transport::ice_connection_state::RTCIceConnectionState::Closed
+                ) {
+                    input::release_all_inputs();
+                }
             })
         }));
 
@@ -184,6 +192,7 @@ impl RtcHostSession {
     }
 
     pub async fn close(&self) {
+        input::release_all_inputs();
         let _ = self.pc.close().await;
     }
 }

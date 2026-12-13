@@ -1,9 +1,14 @@
+use std::collections::HashSet;
+use std::sync::Mutex;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
 };
+
+static PRESSED_KEYS: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+static PRESSED_BUTTONS: Mutex<u8> = Mutex::new(0);
 
 /// Injects pure relative mouse deltas (never MOUSEEVENTF_ABSOLUTE) so FPS cameras
 /// like PUBG rotate 360 degrees without hitting screen edges.
@@ -30,6 +35,14 @@ pub fn inject_mouse_delta(dx: i32, dy: i32) {
 }
 
 pub fn inject_mouse_button(button: u8, down: bool) {
+    if let Ok(mut mask) = PRESSED_BUTTONS.lock() {
+        let bit = 1u8.checked_shl(button as u32).unwrap_or(0);
+        if down {
+            *mask |= bit;
+        } else {
+            *mask &= !bit;
+        }
+    }
     let flag = match (button, down) {
         (0, true) => MOUSEEVENTF_LEFTDOWN,
         (0, false) => MOUSEEVENTF_LEFTUP,
@@ -138,8 +151,11 @@ fn map_code_hash_to_scancode(code_hash: u32) -> Option<(u16, bool)> {
         x if x == h("KeyB") => Some((0x30, false)),
         x if x == h("KeyN") => Some((0x31, false)),
         x if x == h("KeyM") => Some((0x32, false)),
+        x if x == h("ShiftRight") => Some((0x36, false)),
         x if x == h("AltLeft") => Some((0x38, false)),
         x if x == h("Space") => Some((0x39, false)),
+        x if x == h("ControlRight") => Some((0x1D, true)),
+        x if x == h("AltRight") => Some((0x38, true)),
         x if x == h("F1") => Some((0x3B, false)),
         x if x == h("F2") => Some((0x3C, false)),
         x if x == h("F3") => Some((0x3D, false)),
@@ -156,6 +172,18 @@ pub fn inject_key_hash(code_hash: u32, down: bool) {
     let Some((scan, extended)) = map_code_hash_to_scancode(code_hash) else {
         return;
     };
+    if let Ok(mut guard) = PRESSED_KEYS.lock() {
+        let set = guard.get_or_insert_with(HashSet::new);
+        if down {
+            set.insert(code_hash);
+        } else {
+            set.remove(&code_hash);
+        }
+    }
+    send_scancode(scan, extended, down);
+}
+
+fn send_scancode(scan: u16, extended: bool, down: bool) {
     let mut flags = KEYEVENTF_SCANCODE;
     if !down {
         flags |= KEYEVENTF_KEYUP;
@@ -178,5 +206,44 @@ pub fn inject_key_hash(code_hash: u32, down: bool) {
     };
     unsafe {
         SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Releases all held keys and mouse buttons on disconnect/unlock so modifier keys never stick.
+pub fn release_all_inputs() {
+    if let Ok(mut guard) = PRESSED_KEYS.lock() {
+        if let Some(set) = guard.as_mut() {
+            let keys: Vec<u32> = set.drain().collect();
+            for h in keys {
+                if let Some((scan, ext)) = map_code_hash_to_scancode(h) {
+                    send_scancode(scan, ext, false);
+                }
+            }
+        }
+    }
+    // Safety release for modifier keys
+    for (scan, ext) in [
+        (0x1Du16, false),
+        (0x1D, true),
+        (0x2A, false),
+        (0x36, false),
+        (0x38, false),
+        (0x38, true),
+    ] {
+        send_scancode(scan, ext, false);
+    }
+
+    if let Ok(mut mask) = PRESSED_BUTTONS.lock() {
+        let m = *mask;
+        *mask = 0;
+        if (m & 1) != 0 {
+            inject_mouse_button(0, false);
+        }
+        if (m & 2) != 0 {
+            inject_mouse_button(1, false);
+        }
+        if (m & 4) != 0 {
+            inject_mouse_button(2, false);
+        }
     }
 }

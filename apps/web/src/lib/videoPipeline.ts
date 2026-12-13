@@ -16,7 +16,7 @@ interface PendingFrame {
 }
 
 const CODEC_STRING_MAP: Record<VideoCodec, string> = {
-  h264: 'avc1.42E01F',
+  h264: 'avc1.640034',
   hevc: 'hvc1.1.6.L120.90',
   av1: 'av01.0.08M.08',
 };
@@ -199,6 +199,7 @@ export class LowLatencyVideoPipeline {
 
     const tex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);

@@ -25,6 +25,7 @@ export class FpsInputController {
   private sendPacket: (buf: ArrayBuffer) => void;
   private onLockChange: (locked: boolean) => void;
   private locked = false;
+  private pressedCodes = new Set<string>();
 
   constructor(opts: InputControllerOptions) {
     this.target = opts.target;
@@ -63,9 +64,26 @@ export class FpsInputController {
     }
   }
 
+  private releaseAllKeys(): void {
+    for (const code of this.pressedCodes) {
+      this.sendPacket(encodeKeyEvent(fnv1a32(code), false));
+    }
+    this.pressedCodes.clear();
+  }
+
   private handlePointerLockChange = (): void => {
-    this.locked = document.pointerLockElement === this.target;
+    const nowLocked = document.pointerLockElement === this.target;
+    if (this.locked && !nowLocked) {
+      this.releaseAllKeys();
+    }
+    this.locked = nowLocked;
     this.onLockChange(this.locked);
+  };
+
+  private handleWindowBlur = (): void => {
+    if (this.pressedCodes.size > 0) {
+      this.releaseAllKeys();
+    }
   };
 
   private handlePointerMove = (e: Event): void => {
@@ -103,19 +121,23 @@ export class FpsInputController {
 
   private handleKeyDown = (e: KeyboardEvent): void => {
     if (!this.locked) return;
-    // Allow Escape / Ctrl+Shift+M to release pointer lock cleanly
+    // Allow Ctrl+Shift+M to release pointer lock cleanly without sticking Ctrl/Shift
     if (e.ctrlKey && e.shiftKey && e.code === 'KeyM') {
+      e.preventDefault();
+      this.releaseAllKeys();
       this.exitFpsMode();
       return;
     }
     if (e.repeat) return;
     e.preventDefault();
+    this.pressedCodes.add(e.code);
     this.sendPacket(encodeKeyEvent(fnv1a32(e.code), true));
   };
 
   private handleKeyUp = (e: KeyboardEvent): void => {
     if (!this.locked) return;
     e.preventDefault();
+    this.pressedCodes.delete(e.code);
     this.sendPacket(encodeKeyEvent(fnv1a32(e.code), false));
   };
 
@@ -137,9 +159,11 @@ export class FpsInputController {
     this.target.addEventListener('contextmenu', this.handleContextMenu);
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
+    window.addEventListener('blur', this.handleWindowBlur);
   }
 
   destroy(): void {
+    this.releaseAllKeys();
     document.removeEventListener('pointerlockchange', this.handlePointerLockChange);
     this.target.removeEventListener('pointerrawupdate', this.handlePointerMove);
     this.target.removeEventListener('pointermove', this.handlePointerMove);
@@ -149,6 +173,7 @@ export class FpsInputController {
     this.target.removeEventListener('contextmenu', this.handleContextMenu);
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
+    window.removeEventListener('blur', this.handleWindowBlur);
     this.exitFpsMode();
   }
 }

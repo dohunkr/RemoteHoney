@@ -12,18 +12,18 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
 use windows::Win32::Media::MediaFoundation::{
-    eAVEncCommonRateControlMode_CBR, ICodecAPI, IMFActivate, IMFMediaBuffer,
-    IMFMediaEventGenerator, IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264,
-    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High, ICodecAPI, IMFActivate,
+    IMFMediaBuffer, IMFMediaEventGenerator, IMFSample, IMFTransform, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_AV1,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NONE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
-    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFMediaType_Video, MFSTARTUP_NOSOCKET,
-    METransformHaveOutput, METransformNeedInput, CODECAPI_AVEncCommonMaxBitRate,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
+    MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFMediaType_Video,
+    MFSTARTUP_NOSOCKET, METransformHaveOutput, METransformNeedInput, CODECAPI_AVEncCommonMaxBitRate,
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
     CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode,
@@ -506,6 +506,9 @@ impl MfEncoder {
         let out_type = MFCreateMediaType().map_err(|e| format!("MFCreateMediaType out: {e}"))?;
         out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
         out_type.SetGUID(&MF_MT_SUBTYPE, &out_subtype).map_err(|e| e.to_string())?;
+        if codec == "h264" {
+            let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32);
+        }
         out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps * 1000).map_err(|e| e.to_string())?;
         out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).map_err(|e| e.to_string())?;
         out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height)).map_err(|e| e.to_string())?;
@@ -519,6 +522,21 @@ impl MfEncoder {
         in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height)).map_err(|e| e.to_string())?;
         in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1)).map_err(|e| e.to_string())?;
         mft.SetInputType(0, &in_type, 0).map_err(|e| format!("SetInputType: {e}"))?;
+
+        // Re-apply ICodecAPI after SetOutputType/SetInputType so NVIDIA MFT respects CBR & bitrate
+        if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
+            let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
+            let _ = codec_api.SetValue(
+                &CODECAPI_AVEncCommonRateControlMode,
+                &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+            );
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(target_bps));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(target_bps));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(100u32));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(100u32));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
+            let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps.max(30)));
+        }
 
         let out_info = mft.GetOutputStreamInfo(0).map_err(|e| format!("GetOutputStreamInfo: {e}"))?;
         let output_size = out_info.cbSize.max(512 * 1024);
@@ -701,4 +719,43 @@ pub fn run_capture_loop(
 
         CoUninitialize();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dxgi_and_mf_encoder_smoke() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let mut cap = DxgiCapture::new().expect("DxgiCapture::new failed");
+            let w = cap.src_w;
+            let h = cap.src_h;
+            let enc = MfEncoder::new("h264", w, h, 120, 50000)
+                .expect("MfEncoder::new failed");
+            let mut nv12 = vec![0u8; (w as usize * h as usize * 3) / 2];
+            let mut count = 0;
+            for i in 0..60 {
+                if let Ok(true) = cap.grab_nv12(w as usize, h as usize, &mut nv12) {
+                    let frames = enc
+                        .encode_nv12(&nv12, i * 83_333)
+                        .expect("encode_nv12 failed");
+                    for f in frames {
+                        println!(
+                            "Frame #{count}: {}x{} {} bytes, keyframe={}",
+                            w, h, f.data.len(), f.is_keyframe
+                        );
+                        count += 1;
+                    }
+                    if count >= 5 {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            CoUninitialize();
+            assert!(count > 0, "Did not produce encoded H.264 frames");
+        }
+    }
 }

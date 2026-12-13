@@ -137,11 +137,10 @@ async fn start_host_internal(
         return Err("Host is already running".to_string());
     }
 
-    if req.width == 0 || req.height == 0 {
-        let (nw, nh) = capture::detect_primary_resolution();
-        req.width = nw;
-        req.height = nh;
-    }
+    // Always stream at native monitor resolution for razor-sharp desktop text
+    let (nw, nh) = capture::detect_primary_resolution();
+    req.width = nw;
+    req.height = nh;
 
     save_saved_config(&guard.config_path, &req);
 
