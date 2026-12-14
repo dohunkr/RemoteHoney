@@ -15,11 +15,37 @@ interface PendingFrame {
   chunks: Array<Uint8Array | null>;
 }
 
-const CODEC_STRING_MAP: Record<VideoCodec, string> = {
-  h264: 'avc1.640034',
-  hevc: 'hvc1.1.6.L120.90',
-  av1: 'av01.0.08M.08',
+const CODEC_CANDIDATES: Record<VideoCodec, string[]> = {
+  h264: ['avc1.640032', 'avc1.640028', 'avc1.4D4028', 'avc1.42E01F'],
+  hevc: ['hvc1.1.6.L120.90', 'hvc1.1.6.L93.B0', 'hev1.1.6.L120.90'],
+  av1: ['av01.0.08M.08', 'av01.0.04M.08'],
 };
+
+async function pickSupportedConfig(
+  codec: VideoCodec
+): Promise<VideoDecoderConfig> {
+  const candidates = CODEC_CANDIDATES[codec];
+  for (const hw of ['prefer-hardware', 'no-preference'] as const) {
+    for (const c of candidates) {
+      const cfg: VideoDecoderConfig = {
+        codec: c,
+        hardwareAcceleration: hw,
+        optimizeForLatency: true,
+      };
+      try {
+        const res = await VideoDecoder.isConfigSupported(cfg);
+        if (res.supported) return cfg;
+      } catch {
+        // Try next candidate
+      }
+    }
+  }
+  return {
+    codec: candidates[candidates.length - 1],
+    hardwareAcceleration: 'no-preference',
+    optimizeForLatency: true,
+  };
+}
 
 export class LowLatencyVideoPipeline {
   private canvas: HTMLCanvasElement;
@@ -51,14 +77,17 @@ export class LowLatencyVideoPipeline {
     this.texture = this.initWebGL(gl);
   }
 
-  configure(codec: VideoCodec, width: number, height: number): void {
+  async configure(codec: VideoCodec, width: number, height: number): Promise<void> {
     this.decoder?.close();
+    this.decoder = null;
     this.waitingForKeyframe = true;
     this.pending.clear();
 
     this.canvas.width = width;
     this.canvas.height = height;
     this.gl.viewport(0, 0, width, height);
+
+    const bestConfig = await pickSupportedConfig(codec);
 
     const decoder = new VideoDecoder({
       output: (frame) => {
@@ -86,17 +115,13 @@ export class LowLatencyVideoPipeline {
       },
     });
 
-    decoder.configure({
-      codec: CODEC_STRING_MAP[codec],
-      hardwareAcceleration: 'prefer-hardware',
-      optimizeForLatency: true,
-    });
+    decoder.configure(bestConfig);
     this.decoder = decoder;
   }
 
   pushPacket(buf: ArrayBuffer): void {
     const chunk = decodeVideoChunk(buf);
-    if (!chunk || !this.decoder) return;
+    if (!chunk || !this.decoder || this.decoder.state !== 'configured') return;
 
     if (chunk.frameId <= this.lastDecodedFrameId) return;
 

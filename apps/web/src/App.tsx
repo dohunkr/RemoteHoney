@@ -80,7 +80,7 @@ export default function App() {
         roomId: roomId.trim(),
         password,
         onConfig: (cfg) => {
-          pipeline.configure(cfg.codec, cfg.width, cfg.height);
+          void pipeline.configure(cfg.codec, cfg.width, cfg.height);
         },
         onVideoPacket: (buf) => {
           pipeline.pushPacket(buf);
