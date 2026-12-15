@@ -160,155 +160,190 @@ async fn start_host_internal(
         let mut active_session: Option<Arc<rtc::RtcHostSession>> = None;
         let mut media_stop_tx: Option<watch::Sender<bool>> = None;
 
-        let ws_res = tokio::time::timeout(
-            std::time::Duration::from_secs(8),
-            connect_async(&ws_url),
-        )
-        .await;
+        // Auto-reconnect loop: survives Windows boot before network is ready, sleep/wake, and idle WS drops
+        loop {
+            if *stop_rx.borrow() {
+                break;
+            }
 
-        match ws_res {
-            Ok(Ok((ws_stream, _))) => {
-                let (mut write, mut read) = ws_stream.split();
-                let payload = RegisterHostPayload {
-                    msg_type: "register_host",
-                    room_id: &req.room_id,
-                    password_hash: &password_hash,
-                    config: StreamConfigPayload {
-                        width: req.width,
-                        height: req.height,
-                        fps: req.fps,
-                        bitrate_kbps: req.bitrate_kbps,
-                        codec: &req.codec,
-                    },
-                };
-                if let Ok(json) = serde_json::to_string(&payload) {
-                    let _ = write.send(Message::Text(json.into())).await;
-                }
+            {
+                let mut g = shared.lock().await;
+                g.signaling_state = "Connecting to Signaling...".to_string();
+            }
 
-                {
-                    let mut g = shared.lock().await;
-                    g.signaling_state = "Online (Waiting for Chromebook)".to_string();
-                }
+            let ws_res = tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                connect_async(&ws_url),
+            )
+            .await;
 
-                let (ws_out_tx, mut ws_out_rx) = mpsc::unbounded_channel::<String>();
+            match ws_res {
+                Ok(Ok((ws_stream, _))) => {
+                    let (mut write, mut read) = ws_stream.split();
+                    let payload = RegisterHostPayload {
+                        msg_type: "register_host",
+                        room_id: room,
+                        password_hash: &password_hash,
+                        config: StreamConfigPayload {
+                            width: req.width,
+                            height: req.height,
+                            fps: req.fps,
+                            bitrate_kbps: req.bitrate_kbps,
+                            codec: &req.codec,
+                        },
+                    };
+                    if let Ok(json) = serde_json::to_string(&payload) {
+                        let _ = write.send(Message::Text(json.into())).await;
+                    }
 
-                loop {
-                    tokio::select! {
-                        _ = stop_rx.changed() => {
-                            if *stop_rx.borrow() {
-                                let _ = write.close().await;
-                                break;
-                            }
-                        }
-                        Some(out_json) = ws_out_rx.recv() => {
-                            let _ = write.send(Message::Text(out_json.into())).await;
-                        }
-                        msg = read.next() => {
-                            match msg {
-                                Some(Ok(Message::Text(text))) => {
-                                    let Ok(parsed) = serde_json::from_str::<IncomingSignaling>(&text) else {
-                                        continue;
-                                    };
-                                    match parsed.msg_type.as_str() {
-                                        "peer_ready" => {
-                                            if let Some(tx) = media_stop_tx.take() {
-                                                let _ = tx.send(true);
-                                            }
-                                            if let Some(prev) = active_session.take() {
-                                                prev.close().await;
-                                            }
+                    {
+                        let mut g = shared.lock().await;
+                        g.signaling_state = if active_session.is_some() {
+                            "Streaming (P2P Connected)".to_string()
+                        } else {
+                            "Online (Waiting for Chromebook)".to_string()
+                        };
+                    }
 
-                                            match rtc::RtcHostSession::create(&req.signaling_url, ws_out_tx.clone()).await {
-                                                Ok((session, _offer_sdp)) => {
-                                                    let (m_tx, m_rx) = watch::channel(false);
-                                                    let rt = tokio::runtime::Handle::current();
+                    let (ws_out_tx, mut ws_out_rx) = mpsc::unbounded_channel::<String>();
+                    let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(20));
+                    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-                                                    let (frame_tx, mut frame_rx) = mpsc::channel::<capture::EncodedFrame>(2);
-                                                    let s_vid = session.clone();
-                                                    rt.spawn(async move {
-                                                        while let Some(frame) = frame_rx.recv().await {
-                                                            s_vid.send_video_frame(&frame).await;
-                                                        }
-                                                    });
-
-                                                    capture::run_capture_loop(
-                                                        req.codec.clone(),
-                                                        req.width,
-                                                        req.height,
-                                                        req.fps,
-                                                        req.bitrate_kbps,
-                                                        m_rx.clone(),
-                                                        move |frame| {
-                                                            let _ = frame_tx.try_send(frame);
-                                                        },
-                                                    );
-
-                                                    let s_aud = session.clone();
-                                                    audio::run_audio_loop(m_rx, move |pcm| {
-                                                        let s = s_aud.clone();
-                                                        let owned = pcm.to_vec();
-                                                        rt.spawn(async move {
-                                                            s.send_audio_pcm(&owned).await;
-                                                        });
-                                                    });
-
-                                                    media_stop_tx = Some(m_tx);
-                                                    active_session = Some(session);
-
-                                                    let mut g = shared.lock().await;
-                                                    g.signaling_state = "Streaming (P2P Connected)".to_string();
-                                                }
-                                                Err(e) => {
-                                                    let mut g = shared.lock().await;
-                                                    g.signaling_state = format!("WebRTC Error: {e}");
-                                                }
-                                            }
-                                        }
-                                        "sdp_answer" => {
-                                            if let (Some(sess), Some(sdp)) = (&active_session, parsed.sdp) {
-                                                if let Err(e) = sess.apply_answer(sdp).await {
-                                                    let mut g = shared.lock().await;
-                                                    g.signaling_state = format!("Answer Error: {e}");
-                                                }
-                                            }
-                                        }
-                                        "ice_candidate" => {
-                                            if let (Some(sess), Some(cand)) = (&active_session, parsed.candidate) {
-                                                if let Err(e) = sess.add_ice(cand, parsed.sdp_mid, parsed.sdp_mline_index).await {
-                                                    eprintln!("[WebRTC] add_ice err: {e}");
-                                                }
-                                            }
-                                        }
-                                        "peer_disconnected" => {
-                                            // Client closes signaling WS once P2P is established; keep active_session alive.
-                                            let mut g = shared.lock().await;
-                                            if active_session.is_none() {
-                                                g.signaling_state = "Online (Waiting for Chromebook)".to_string();
-                                            }
-                                        }
-                                        _ => {}
-                                    }
+                    loop {
+                        tokio::select! {
+                            _ = stop_rx.changed() => {
+                                if *stop_rx.borrow() {
+                                    let _ = write.close().await;
+                                    break;
                                 }
-                                Some(Ok(Message::Close(_))) | None => break,
-                                _ => {}
+                            }
+                            _ = ping_interval.tick() => {
+                                let ping = serde_json::json!({
+                                    "type": "ping",
+                                    "ts": 0
+                                });
+                                if write.send(Message::Text(ping.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(out_json) = ws_out_rx.recv() => {
+                                if write.send(Message::Text(out_json.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            msg = read.next() => {
+                                match msg {
+                                    Some(Ok(Message::Text(text))) => {
+                                        let Ok(parsed) = serde_json::from_str::<IncomingSignaling>(&text) else {
+                                            continue;
+                                        };
+                                        match parsed.msg_type.as_str() {
+                                            "peer_ready" => {
+                                                if let Some(tx) = media_stop_tx.take() {
+                                                    let _ = tx.send(true);
+                                                }
+                                                if let Some(prev) = active_session.take() {
+                                                    prev.close().await;
+                                                }
+
+                                                match rtc::RtcHostSession::create(&req.signaling_url, ws_out_tx.clone()).await {
+                                                    Ok((session, _offer_sdp)) => {
+                                                        let (m_tx, m_rx) = watch::channel(false);
+                                                        let rt = tokio::runtime::Handle::current();
+
+                                                        let (frame_tx, mut frame_rx) = mpsc::channel::<capture::EncodedFrame>(2);
+                                                        let s_vid = session.clone();
+                                                        rt.spawn(async move {
+                                                            while let Some(frame) = frame_rx.recv().await {
+                                                                s_vid.send_video_frame(&frame).await;
+                                                            }
+                                                        });
+
+                                                        capture::run_capture_loop(
+                                                            req.codec.clone(),
+                                                            req.width,
+                                                            req.height,
+                                                            req.fps,
+                                                            req.bitrate_kbps,
+                                                            m_rx.clone(),
+                                                            move |frame| {
+                                                                let _ = frame_tx.try_send(frame);
+                                                            },
+                                                        );
+
+                                                        let s_aud = session.clone();
+                                                        audio::run_audio_loop(m_rx, move |pcm| {
+                                                            let s = s_aud.clone();
+                                                            let owned = pcm.to_vec();
+                                                            rt.spawn(async move {
+                                                                s.send_audio_pcm(&owned).await;
+                                                            });
+                                                        });
+
+                                                        media_stop_tx = Some(m_tx);
+                                                        active_session = Some(session);
+
+                                                        let mut g = shared.lock().await;
+                                                        g.signaling_state = "Streaming (P2P Connected)".to_string();
+                                                    }
+                                                    Err(e) => {
+                                                        let mut g = shared.lock().await;
+                                                        g.signaling_state = format!("WebRTC Error: {e}");
+                                                    }
+                                                }
+                                            }
+                                            "sdp_answer" => {
+                                                if let (Some(sess), Some(sdp)) = (&active_session, parsed.sdp) {
+                                                    if let Err(e) = sess.apply_answer(sdp).await {
+                                                        let mut g = shared.lock().await;
+                                                        g.signaling_state = format!("Answer Error: {e}");
+                                                    }
+                                                }
+                                            }
+                                            "ice_candidate" => {
+                                                if let (Some(sess), Some(cand)) = (&active_session, parsed.candidate) {
+                                                    if let Err(e) = sess.add_ice(cand, parsed.sdp_mid, parsed.sdp_mline_index).await {
+                                                        eprintln!("[WebRTC] add_ice err: {e}");
+                                                    }
+                                                }
+                                            }
+                                            "peer_disconnected" => {
+                                                // Client closes signaling WS once P2P is established; keep active_session alive.
+                                                let mut g = shared.lock().await;
+                                                if active_session.is_none() {
+                                                    g.signaling_state = "Online (Waiting for Chromebook)".to_string();
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                                    _ => {}
+                                }
                             }
                         }
                     }
                 }
+                Ok(Err(err)) => {
+                    let mut g = shared.lock().await;
+                    g.signaling_state = format!("Reconnecting... ({err})");
+                }
+                Err(_) => {
+                    let mut g = shared.lock().await;
+                    g.signaling_state = "Reconnecting... (Timeout)".to_string();
+                }
             }
-            Ok(Err(err)) => {
-                let mut g = shared.lock().await;
-                g.signaling_state = format!("Signaling Error: {err}");
-                g.running = false;
-                g.stop_tx = None;
-                return;
+
+            if *stop_rx.borrow() {
+                break;
             }
-            Err(_) => {
-                let mut g = shared.lock().await;
-                g.signaling_state = "Signaling Error: Connection Timeout".to_string();
-                g.running = false;
-                g.stop_tx = None;
-                return;
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {}
             }
         }
 
