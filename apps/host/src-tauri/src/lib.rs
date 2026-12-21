@@ -137,10 +137,11 @@ async fn start_host_internal(
         return Err("Host is already running".to_string());
     }
 
-    // Always stream at native monitor resolution for razor-sharp desktop text
-    let (nw, nh) = capture::detect_primary_resolution();
-    req.width = nw;
-    req.height = nh;
+    if req.width == 0 || req.height == 0 {
+        let (nw, nh) = capture::detect_primary_resolution();
+        req.width = nw;
+        req.height = nh;
+    }
 
     save_saved_config(&guard.config_path, &req);
 
@@ -251,11 +252,28 @@ async fn start_host_internal(
                                                         let (m_tx, m_rx) = watch::channel(false);
                                                         let rt = tokio::runtime::Handle::current();
 
+                                                        let congested = Arc::new(std::sync::atomic::AtomicBool::new(false));
                                                         let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<capture::EncodedFrame>();
                                                         let s_vid = session.clone();
+                                                        let cong_sender = congested.clone();
                                                         rt.spawn(async move {
-                                                            while let Some(frame) = frame_rx.recv().await {
-                                                                s_vid.send_video_frame(&frame).await;
+                                                            loop {
+                                                                match tokio::time::timeout(
+                                                                    std::time::Duration::from_millis(5),
+                                                                    frame_rx.recv(),
+                                                                )
+                                                                .await
+                                                                {
+                                                                    Ok(Some(frame)) => {
+                                                                        s_vid.send_video_frame(&frame).await;
+                                                                    }
+                                                                    Ok(None) => break,
+                                                                    Err(_) => {}
+                                                                }
+                                                                cong_sender.store(
+                                                                    s_vid.is_video_congested().await,
+                                                                    std::sync::atomic::Ordering::Relaxed,
+                                                                );
                                                             }
                                                         });
 
@@ -265,6 +283,7 @@ async fn start_host_internal(
                                                             req.height,
                                                             req.fps,
                                                             req.bitrate_kbps,
+                                                            congested,
                                                             m_rx.clone(),
                                                             move |frame| {
                                                                 let _ = frame_tx.send(frame);

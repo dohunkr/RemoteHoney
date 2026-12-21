@@ -174,7 +174,9 @@ struct GpuNv12Converter {
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     nv12_gpu: ID3D11Texture2D,
-    nv12_staging: ID3D11Texture2D,
+    nv12_staging: [ID3D11Texture2D; 2],
+    staging_idx: usize,
+    has_prev_frame: bool,
     output_view: ID3D11VideoProcessorOutputView,
     dst_w: u32,
     dst_h: u32,
@@ -242,11 +244,15 @@ impl GpuNv12Converter {
             CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
             MiscFlags: 0,
         };
-        let mut nv12_staging = None;
+        let mut staging_0 = None;
         device
-            .CreateTexture2D(&staging_desc, None, Some(&mut nv12_staging))
-            .map_err(|e| format!("CreateTexture2D nv12_staging: {e}"))?;
-        let nv12_staging = nv12_staging.unwrap();
+            .CreateTexture2D(&staging_desc, None, Some(&mut staging_0))
+            .map_err(|e| format!("CreateTexture2D staging_0: {e}"))?;
+        let mut staging_1 = None;
+        device
+            .CreateTexture2D(&staging_desc, None, Some(&mut staging_1))
+            .map_err(|e| format!("CreateTexture2D staging_1: {e}"))?;
+        let nv12_staging = [staging_0.unwrap(), staging_1.unwrap()];
 
         let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -273,6 +279,8 @@ impl GpuNv12Converter {
             processor,
             nv12_gpu,
             nv12_staging,
+            staging_idx: 0,
+            has_prev_frame: false,
             output_view,
             dst_w,
             dst_h,
@@ -280,11 +288,11 @@ impl GpuNv12Converter {
     }
 
     unsafe fn convert_and_read(
-        &self,
+        &mut self,
         context: &ID3D11DeviceContext,
         src_bgra: &ID3D11Texture2D,
         nv12_out: &mut [u8],
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
             ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -307,25 +315,54 @@ impl GpuNv12Converter {
 
         let _ = std::mem::ManuallyDrop::into_inner(std::ptr::read(&stream[0].pInputSurface));
 
-        context.CopyResource(&self.nv12_staging, &self.nv12_gpu);
+        let write_idx = self.staging_idx;
+        let read_idx = 1 - self.staging_idx;
+        context.CopyResource(&self.nv12_staging[write_idx], &self.nv12_gpu);
+        self.staging_idx = read_idx;
 
+        if !self.has_prev_frame {
+            self.has_prev_frame = true;
+            // Prime pipeline with first frame immediately
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(&self.nv12_staging[write_idx], 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| format!("Map staging_init: {e}"))?;
+            Self::copy_mapped_nv12(&mapped, self.dst_w as usize, self.dst_h as usize, nv12_out);
+            context.Unmap(&self.nv12_staging[write_idx], 0);
+            return Ok(true);
+        }
+
+        // Map the PREVIOUS frame's staging texture (already completed on GPU -> 0ms stall!)
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         context
-            .Map(&self.nv12_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .Map(&self.nv12_staging[read_idx], 0, D3D11_MAP_READ, 0, Some(&mut mapped))
             .map_err(|e| format!("Map nv12_staging: {e}"))?;
 
-        let w = self.dst_w as usize;
-        let h = self.dst_h as usize;
+        Self::copy_mapped_nv12(&mapped, self.dst_w as usize, self.dst_h as usize, nv12_out);
+        context.Unmap(&self.nv12_staging[read_idx], 0);
+        Ok(true)
+    }
+
+    unsafe fn copy_mapped_nv12(
+        mapped: &D3D11_MAPPED_SUBRESOURCE,
+        w: usize,
+        h: usize,
+        nv12_out: &mut [u8],
+    ) {
         let pitch = mapped.RowPitch as usize;
         let src = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * (h + h / 2));
 
-        // Copy Y plane (h rows)
+        if pitch == w {
+            let total = w * (h + h / 2);
+            nv12_out[..total].copy_from_slice(&src[..total]);
+            return;
+        }
+
         for y in 0..h {
             let s_off = y * pitch;
             let d_off = y * w;
             nv12_out[d_off..d_off + w].copy_from_slice(&src[s_off..s_off + w]);
         }
-        // Copy UV plane (h/2 rows)
         let y_bytes = w * h;
         let src_uv_base = pitch * h;
         for y in 0..(h / 2) {
@@ -333,9 +370,6 @@ impl GpuNv12Converter {
             let d_off = y_bytes + y * w;
             nv12_out[d_off..d_off + w].copy_from_slice(&src[s_off..s_off + w]);
         }
-
-        context.Unmap(&self.nv12_staging, 0);
-        Ok(())
     }
 }
 
@@ -450,11 +484,14 @@ impl DxgiCapture {
 
         let conv_res = self
             .converter
-            .as_ref()
+            .as_mut()
             .unwrap()
             .convert_and_read(&self.context, &tex, nv12_out);
         let _ = self.duplication.ReleaseFrame();
-        conv_res?;
+        let ready = conv_res?;
+        if !ready {
+            return Ok(false);
+        }
 
         if self.pointer_visible {
             overlay_cursor_nv12(
@@ -740,6 +777,7 @@ pub fn run_capture_loop(
     height: u32,
     fps: u32,
     bitrate_kbps: u32,
+    congested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
     on_frame: impl Fn(EncodedFrame) + Send + 'static,
 ) {
@@ -773,6 +811,10 @@ pub fn run_capture_loop(
 
         while !*stop_rx.borrow_and_update() {
             let tick = Instant::now();
+            if congested.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
             let got_new = matches!(cap.grab_nv12(width as usize, height as usize, &mut nv12), Ok(true));
             if got_new {
                 has_frame = true;

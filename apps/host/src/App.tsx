@@ -27,8 +27,9 @@ export default function App() {
   const [roomId, setRoomId] = useState('my-pc');
   const [password, setPassword] = useState('');
   const [codec, setCodec] = useState<'h264' | 'hevc' | 'av1'>('h264');
-  const [fps, setFps] = useState(120);
-  const [bitrateKbps, setBitrateKbps] = useState(50000);
+  const [resolution, setResolution] = useState<'native' | '1080p'>('1080p');
+  const [fps, setFps] = useState(60);
+  const [bitrateKbps, setBitrateKbps] = useState(25000);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [status, setStatus] = useState<HostStatus>({
@@ -47,6 +48,7 @@ export default function App() {
           setRoomId(saved.room_id);
           setPassword(saved.password);
           setCodec(saved.codec);
+          setResolution(saved.width === 1920 && saved.height === 1080 ? '1080p' : 'native');
           setFps(saved.fps);
           setBitrateKbps(saved.bitrate_kbps);
         }
@@ -106,8 +108,8 @@ export default function App() {
           signaling_url: DEFAULT_SIGNALING_URL,
           room_id: roomId.trim() || 'my-pc',
           password,
-          width: 0,
-          height: 0,
+          width: resolution === '1080p' ? 1920 : 0,
+          height: resolution === '1080p' ? 1080 : 0,
           fps,
           bitrate_kbps: bitrateKbps,
           codec,
@@ -154,6 +156,16 @@ export default function App() {
         </section>
 
         <section className="card">
+          <div className="field">
+            <label>해상도</label>
+            <select
+              value={resolution}
+              onChange={(e) => setResolution(e.target.value as 'native' | '1080p')}
+            >
+              <option value="1080p">1920x1080 (게임 60+ FPS 안정화 권장)</option>
+              <option value="native">모니터 네이티브 (2560x1440)</option>
+            </select>
+          </div>
           <div className="field">
             <label>하드웨어 인코더 (NVENC)</label>
             <select

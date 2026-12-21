@@ -241,9 +241,9 @@ impl RtcHostSession {
         if self.video_dc.ready_state()
             != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
         {
-            return true;
+            return false;
         }
-        self.video_dc.buffered_amount().await > 512 * 1024
+        self.video_dc.buffered_amount().await > 256 * 1024
     }
 
     pub async fn send_video_frame(&self, frame: &EncodedFrame) {
