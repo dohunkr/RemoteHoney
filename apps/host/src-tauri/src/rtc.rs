@@ -109,12 +109,18 @@ impl RtcHostSession {
                 .map_err(|e| format!("new_peer_connection: {e}"))?,
         );
 
+        // Video MUST be ordered/reliable for H.264/HEVC/AV1 P-frame reference integrity;
+        // backpressure before encoding prevents latency buildup.
         let video_opts = RTCDataChannelInit {
-            ordered: Some(false),
-            max_retransmits: Some(2),
+            ordered: Some(true),
             ..Default::default()
         };
         let audio_opts = RTCDataChannelInit {
+            ordered: Some(false),
+            max_retransmits: Some(0),
+            ..Default::default()
+        };
+        let mouse_opts = RTCDataChannelInit {
             ordered: Some(false),
             max_retransmits: Some(0),
             ..Default::default()
@@ -128,10 +134,22 @@ impl RtcHostSession {
             .create_data_channel("audio", Some(audio_opts))
             .await
             .map_err(|e| format!("create audio dc: {e}"))?;
+        let mouse_dc = pc
+            .create_data_channel("mouse", Some(mouse_opts))
+            .await
+            .map_err(|e| format!("create mouse dc: {e}"))?;
         let input_dc = pc
             .create_data_channel("input", None)
             .await
             .map_err(|e| format!("create input dc: {e}"))?;
+
+        let mouse_dc_clone = mouse_dc.clone();
+        mouse_dc.on_message(Box::new(move |msg: DataChannelMessage| {
+            let dc = mouse_dc_clone.clone();
+            Box::pin(async move {
+                handle_input_packet(&msg.data, &dc).await;
+            })
+        }));
 
         let input_dc_clone = input_dc.clone();
         input_dc.on_message(Box::new(move |msg: DataChannelMessage| {
@@ -217,6 +235,15 @@ impl RtcHostSession {
             })
             .await
             .map_err(|e| format!("add_ice_candidate: {e}"))
+    }
+
+    pub async fn is_video_congested(&self) -> bool {
+        if self.video_dc.ready_state()
+            != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+        {
+            return true;
+        }
+        self.video_dc.buffered_amount().await > 512 * 1024
     }
 
     pub async fn send_video_frame(&self, frame: &EncodedFrame) {

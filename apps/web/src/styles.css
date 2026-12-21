@@ -146,9 +146,18 @@ body,
   place-items: center;
 }
 
-.stream-stage.locked,
-.stream-stage.locked canvas {
+.stream-stage,
+.stream-canvas {
   cursor: none !important;
+}
+
+.hud-bar,
+.hud-bar * {
+  cursor: default !important;
+}
+
+.hud-btn {
+  cursor: pointer !important;
 }
 
 .stream-canvas {

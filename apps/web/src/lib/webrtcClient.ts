@@ -23,6 +23,7 @@ export class RemoteHoneyPeer {
   private ws: WebSocket | null = null;
   private pc: RTCPeerConnection | null = null;
   private inputChannel: RTCDataChannel | null = null;
+  private mouseChannel: RTCDataChannel | null = null;
   private pingTimer: number | null = null;
   private remoteDescSet = false;
   private pendingIce: RTCIceCandidateInit[] = [];
@@ -172,6 +173,8 @@ export class RemoteHoneyPeer {
             this.opts.onAudioPacket(ev.data);
           }
         };
+      } else if (ch.label === 'mouse') {
+        this.mouseChannel = ch;
       } else if (ch.label === 'input') {
         this.inputChannel = ch;
         ch.onopen = () => {
@@ -196,6 +199,14 @@ export class RemoteHoneyPeer {
     }
   }
 
+  sendMouse(buf: ArrayBuffer): void {
+    if (this.mouseChannel?.readyState === 'open') {
+      this.mouseChannel.send(buf);
+    } else if (this.inputChannel?.readyState === 'open') {
+      this.inputChannel.send(buf);
+    }
+  }
+
   private startLatencyPing(): void {
     if (this.pingTimer !== null) window.clearInterval(this.pingTimer);
     this.pingTimer = window.setInterval(() => {
@@ -216,6 +227,8 @@ export class RemoteHoneyPeer {
     }
     this.inputChannel?.close();
     this.inputChannel = null;
+    this.mouseChannel?.close();
+    this.mouseChannel = null;
     this.pc?.close();
     this.pc = null;
     this.remoteDescSet = false;

@@ -103,6 +103,7 @@ export default function App() {
       const input = new FpsInputController({
         target: stageRef.current,
         sendPacket: (buf) => peer.sendInput(buf),
+        sendMousePacket: (buf) => peer.sendMouse(buf),
         onLockChange: setPointerLocked,
       });
       inputRef.current = input;

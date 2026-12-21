@@ -8,6 +8,7 @@ import {
 export interface InputControllerOptions {
   target: HTMLElement;
   sendPacket: (buf: ArrayBuffer) => void;
+  sendMousePacket?: (buf: ArrayBuffer) => void;
   onLockChange: (locked: boolean) => void;
 }
 
@@ -23,13 +24,19 @@ function fnv1a32(str: string): number {
 export class FpsInputController {
   private target: HTMLElement;
   private sendPacket: (buf: ArrayBuffer) => void;
+  private sendMousePacket: (buf: ArrayBuffer) => void;
   private onLockChange: (locked: boolean) => void;
   private locked = false;
   private pressedCodes = new Set<string>();
+  private accumDx = 0;
+  private accumDy = 0;
+  private flushTimer: number | null = null;
+  private skipFirstMove = false;
 
   constructor(opts: InputControllerOptions) {
     this.target = opts.target;
     this.sendPacket = opts.sendPacket;
+    this.sendMousePacket = opts.sendMousePacket ?? opts.sendPacket;
     this.onLockChange = opts.onLockChange;
     this.attach();
   }
@@ -50,7 +57,6 @@ export class FpsInputController {
         }) => Promise<void> | void
       )({ unadjustedMovement: true });
     } catch {
-      // Fallback if ChromeOS rejects unadjustedMovement on a specific pointer device
       this.target.requestPointerLock();
     }
   }
@@ -76,6 +82,11 @@ export class FpsInputController {
     if (this.locked && !nowLocked) {
       this.releaseAllKeys();
     }
+    if (!this.locked && nowLocked) {
+      this.skipFirstMove = true;
+      this.accumDx = 0;
+      this.accumDy = 0;
+    }
     this.locked = nowLocked;
     this.onLockChange(this.locked);
   };
@@ -86,30 +97,49 @@ export class FpsInputController {
     }
   };
 
+  private flushMouse = (): void => {
+    this.flushTimer = null;
+    const sendX = Math.trunc(this.accumDx);
+    const sendY = Math.trunc(this.accumDy);
+    if (sendX !== 0 || sendY !== 0) {
+      this.accumDx -= sendX;
+      this.accumDy -= sendY;
+      this.sendMousePacket(encodeMouseDelta(sendX, sendY));
+    }
+  };
+
   private handlePointerMove = (e: Event): void => {
     if (!this.locked) return;
+    if (this.skipFirstMove) {
+      this.skipFirstMove = false;
+      return;
+    }
     const pe = e as PointerEvent;
     const events = typeof pe.getCoalescedEvents === 'function' ? pe.getCoalescedEvents() : [pe];
-    let dx = 0;
-    let dy = 0;
     for (const item of events) {
-      dx += item.movementX;
-      dy += item.movementY;
+      const mx = item.movementX;
+      const my = item.movementY;
+      // Guard against browser pointer-lock jump spikes
+      if (Math.abs(mx) > 500 || Math.abs(my) > 500) continue;
+      this.accumDx += mx;
+      this.accumDy += my;
     }
-    if (dx !== 0 || dy !== 0) {
-      this.sendPacket(encodeMouseDelta(dx, dy));
+    if (this.flushTimer === null && (Math.abs(this.accumDx) >= 1 || Math.abs(this.accumDy) >= 1)) {
+      this.flushTimer = window.setTimeout(this.flushMouse, 4);
     }
   };
 
   private handleMouseDown = (e: MouseEvent): void => {
     if (!this.locked) return;
     e.preventDefault();
+    this.flushMouse();
     this.sendPacket(encodeMouseButton(e.button, true));
   };
 
   private handleMouseUp = (e: MouseEvent): void => {
     if (!this.locked) return;
     e.preventDefault();
+    this.flushMouse();
     this.sendPacket(encodeMouseButton(e.button, false));
   };
 
@@ -121,7 +151,6 @@ export class FpsInputController {
 
   private handleKeyDown = (e: KeyboardEvent): void => {
     if (!this.locked) return;
-    // Allow Ctrl+Shift+M to release pointer lock cleanly without sticking Ctrl/Shift
     if (e.ctrlKey && e.shiftKey && e.code === 'KeyM') {
       e.preventDefault();
       this.releaseAllKeys();
@@ -147,7 +176,6 @@ export class FpsInputController {
 
   private attach(): void {
     document.addEventListener('pointerlockchange', this.handlePointerLockChange);
-    // Prefer pointerrawupdate when supported in Chrome for lowest input latency
     if ('onpointerrawupdate' in window) {
       this.target.addEventListener('pointerrawupdate', this.handlePointerMove);
     } else {
@@ -163,6 +191,10 @@ export class FpsInputController {
   }
 
   destroy(): void {
+    if (this.flushTimer !== null) {
+      window.clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
     this.releaseAllKeys();
     document.removeEventListener('pointerlockchange', this.handlePointerLockChange);
     this.target.removeEventListener('pointerrawupdate', this.handlePointerMove);

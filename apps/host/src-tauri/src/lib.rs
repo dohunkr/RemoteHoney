@@ -251,7 +251,7 @@ async fn start_host_internal(
                                                         let (m_tx, m_rx) = watch::channel(false);
                                                         let rt = tokio::runtime::Handle::current();
 
-                                                        let (frame_tx, mut frame_rx) = mpsc::channel::<capture::EncodedFrame>(2);
+                                                        let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<capture::EncodedFrame>();
                                                         let s_vid = session.clone();
                                                         rt.spawn(async move {
                                                             while let Some(frame) = frame_rx.recv().await {
@@ -267,7 +267,7 @@ async fn start_host_internal(
                                                             req.bitrate_kbps,
                                                             m_rx.clone(),
                                                             move |frame| {
-                                                                let _ = frame_tx.try_send(frame);
+                                                                let _ = frame_tx.send(frame);
                                                             },
                                                         );
 
